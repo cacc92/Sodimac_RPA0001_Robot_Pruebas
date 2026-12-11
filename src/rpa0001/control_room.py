@@ -1,0 +1,206 @@
+"""RPA0001 en el Control Room: qué informa el proceso de sí mismo y cómo se aplican sus comandos.
+
+El agente (``rpa_core.agent``) es genérico; aquí van las piezas de este proceso, con las mismas reglas que
+RPA00166 (contrato ``docs/contrato-agente.md`` del repo del Control Room, «Comandos»):
+
+- ``retry_item``: solo un ítem en revisión manual (EX-S01 con los intentos agotados o EX-S02): vuelve a
+  Pendiente, con los intentos en cero, y el robot lo toma en la próxima ejecución. Un dato inválido (EX-N01)
+  nunca se reintenta.
+- ``close_item`` / ``close_request``: Pendiente o Procesando → No Completado con EX-M01.
+
+Los manejadores corren con el candado del trabajo tomado y la cola ya respaldada (``CommandExecutor``).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
+from importlib import metadata
+from typing import Any
+
+from rpa0001 import PROCESS_CODE, PROCESS_NAME
+from rpa0001.loader import QUEUE_NAME, TAG_PENDING
+from rpa0001.settings import Settings
+from rpa0001.worker import EX_CONTROL_ROOM, EX_DATA, MANUAL_REVIEW, TAG_EXCEPTION, label
+from rpa_core.agent import (
+    CLOSE_ITEM,
+    CLOSE_REQUEST,
+    NO_CHANGE,
+    OK,
+    REJECTED,
+    RETRY_ITEM,
+    Agent,
+    Command,
+    CommandExecutor,
+    ControlRoomClient,
+    Outcome,
+    ProcessInfo,
+    QueueHandler,
+)
+from rpa_core.errors import ConfigurationError, RpaError
+from rpa_core.locks import single_instance
+from rpa_core.logs import register_secret
+from rpa_core.queue import EXCEPTION, PENDING, WORKING, ItemRecord, QueueReader, StaleItemError, WorkQueue
+from rpa_core.runs import ControlState, RunReader
+from rpa_core.secrets import CredentialStore, WindowsCredentialStore
+
+log = logging.getLogger(__name__)
+
+PACKAGE = "rpa-pruebas"
+TOKEN_ENV = "RPA0001_CONTROL_ROOM_TOKEN"  # noqa: S105 - nombre de la variable, no el token
+"""Reemplaza al Administrador de credenciales (desarrollo y pruebas): el token del robot en el Control Room."""
+EVENT_RETRY = "REINTENTO_CONTROL_ROOM"
+EVENT_CLOSED = "CERRADO_CONTROL_ROOM"
+OPEN = (PENDING, WORKING)
+
+
+def process_info() -> ProcessInfo:
+    try:
+        version = metadata.version(PACKAGE)
+    except metadata.PackageNotFoundError:
+        version = "desconocida"
+    return ProcessInfo(code=PROCESS_CODE, name=PROCESS_NAME, queue=QUEUE_NAME, version=version)
+
+
+def manual_review(item: Mapping[str, Any]) -> str | None:
+    """Motivo de la revisión manual (EX-S01 o EX-S02) de un ítem Pendiente o Procesando, o ``None``."""
+    if item.get("status") not in OPEN:
+        return None
+    reason = (item.get("progress") or {}).get(MANUAL_REVIEW)
+    return str(reason) if reason else None
+
+
+def control_room_token(
+    settings: Settings, *, store_factory: Callable[[], CredentialStore] = WindowsCredentialStore
+) -> str:
+    """El token del robot: la variable ``RPA0001_CONTROL_ROOM_TOKEN`` o el Administrador de credenciales."""
+    token = os.environ.get(TOKEN_ENV, "").strip()
+    if token:
+        register_secret(token)
+        return token
+    target = settings.control_room.credential_target
+    try:
+        token = store_factory().get(target).password
+    except RpaError as error:
+        raise ConfigurationError(
+            "Falta el token del agente para el Control Room",
+            detail=f"guárdelo con: python -m rpa0001 secrets set CONTROL_ROOM --usuario rpa0001 ({error})",
+        ) from error
+    if not token.strip():
+        raise ConfigurationError(f"La credencial {target} no tiene token")
+    register_secret(token.strip())
+    return token.strip()
+
+
+def _target(command: Command, key: str) -> str | None:
+    value = command.target.get(key)
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def retry_item(command: Command, queue: WorkQueue) -> Outcome:
+    """Un ítem en revisión manual vuelve a Pendiente con los intentos en cero."""
+    uid = _target(command, "item_uid")
+    if uid is None:
+        return Outcome(REJECTED, "Falta el ítem a reintentar (target.item_uid)")
+    item = queue.item(uid)
+    if item is None:
+        return Outcome(REJECTED, f"No existe el ítem {uid} en la cola")
+    if item.status not in OPEN:
+        if item.status == EXCEPTION and item.exception_code == EX_DATA:
+            return Outcome(REJECTED, f"La {label(item)} tiene un dato inválido ({EX_DATA}): no se reintenta")
+        return Outcome(REJECTED, f"La {label(item)} ya terminó ({item.status}): solo se reintentan ítems en "
+                                 "revisión manual")
+    review = item.progress.get(MANUAL_REVIEW)
+    if not review:
+        return Outcome(REJECTED, f"La {label(item)} no está en revisión manual: el robot la toma solo en la próxima "
+                                 "ejecución")
+    try:
+        queue.update_item(uid, event=EVENT_RETRY, actor=command.actor, status=PENDING, tag=TAG_PENDING,
+                          progress={MANUAL_REVIEW: None}, reset_attempts=True, expect_progress={MANUAL_REVIEW: review},
+                          detail=f"Reintento pedido desde el Control Room por {command.requested_by}: {command.reason}")
+    except StaleItemError:
+        return Outcome(REJECTED, f"La {label(item)} cambió mientras se aplicaba el comando; revísela de nuevo")
+    return Outcome(OK, f"La {label(item)} quedó Pendiente: el robot la toma en la próxima ejecución")
+
+
+def close_item(command: Command, queue: WorkQueue) -> Outcome:
+    """Un ítem Pendiente o Procesando pasa a No Completado con EX-M01."""
+    uid = _target(command, "item_uid")
+    if uid is None:
+        return Outcome(REJECTED, "Falta el ítem a cerrar (target.item_uid)")
+    item = queue.item(uid)
+    if item is None:
+        return Outcome(REJECTED, f"No existe el ítem {uid} en la cola")
+    if item.status not in OPEN:
+        if item.status == EXCEPTION and item.exception_code == EX_CONTROL_ROOM:
+            return Outcome(NO_CHANGE, f"La {label(item)} ya estaba cerrada ({EX_CONTROL_ROOM})")
+        return Outcome(REJECTED, f"La {label(item)} ya terminó ({item.status}): solo se cierran ítems Pendiente o "
+                                 "Procesando")
+    if not _close(queue, command, [uid]):
+        return Outcome(REJECTED, f"La {label(item)} cambió mientras se aplicaba el comando; revísela de nuevo")
+    return Outcome(OK, f"La {label(item)} quedó No Completado ({EX_CONTROL_ROOM})")
+
+
+def close_request(command: Command, queue: WorkQueue) -> Outcome:
+    """Todos los Pendiente y Procesando de la solicitud pasan a No Completado con EX-M01, en una transacción."""
+    request_id = _target(command, "request_id")
+    if request_id is None:
+        return Outcome(REJECTED, "Falta la solicitud a cerrar (target.request_id)")
+    request = queue.request(request_id)
+    if request is None:
+        return Outcome(REJECTED, f"No existe la solicitud {request_id} en la cola")
+    uids = [item.item_uid for item in queue.items(request_id=request_id) if item.status in OPEN]
+    if not uids:
+        return Outcome(NO_CHANGE, f"La solicitud {request.request_ref} no tiene ítems Pendiente ni Procesando")
+    changed = _close(queue, command, uids)
+    if not changed:
+        return Outcome(REJECTED, f"Los ítems de {request.request_ref} cambiaron mientras se aplicaba el comando")
+    return Outcome(OK, f"{len(changed)} ítem(s) de {request.request_ref} quedaron No Completado ({EX_CONTROL_ROOM})")
+
+
+def _close(queue: WorkQueue, command: Command, uids: list[str]) -> list[ItemRecord]:
+    reason = command.reason or "sin motivo"
+    return queue.update_items(
+        uids, event=EVENT_CLOSED, actor=command.actor, status=EXCEPTION, tag=TAG_EXCEPTION,
+        exception_code=EX_CONTROL_ROOM, exception_detail=f"{EX_CONTROL_ROOM}: Cerrado desde el Control Room: {reason}",
+        detail=f"Cerrado desde el Control Room por {command.requested_by}: {reason}", only_statuses=OPEN,
+    )
+
+
+def queue_handlers() -> dict[str, QueueHandler]:
+    return {RETRY_ITEM: retry_item, CLOSE_ITEM: close_item, CLOSE_REQUEST: close_request}
+
+
+def build_executor(
+    settings: Settings, *, lock: Callable[..., AbstractContextManager[None]] = single_instance
+) -> CommandExecutor:
+    """El ejecutor de comandos: pausa en control.db y cambios a la cola con candado, respaldo y una transacción."""
+    return CommandExecutor(
+        ControlState(settings.control_db),
+        queue_db=settings.queue_db,
+        queue_name=QUEUE_NAME,
+        lock_path=settings.worker_lock,
+        backups_dir=settings.backups_dir,
+        handlers=queue_handlers(),
+        lock=lock,
+    )
+
+
+def build_agent(settings: Settings, token: str) -> Agent:
+    control = settings.control_room
+    if not control.url:
+        raise ConfigurationError("Falta control_room.url: el agente del Control Room está desactivado")
+    client = ControlRoomClient(control.url, token, timeout_s=control.timeout_s, tls_verify=control.tls_verify,
+                               ca_bundle=control.ca_bundle)
+    return Agent(
+        client,
+        QueueReader(settings.queue_db, QUEUE_NAME),
+        RunReader(settings.control_db),
+        process_info(),
+        manual_review=manual_review,
+        interval_s=control.intervalo_s,
+        batch=control.lote,
+        executor=build_executor(settings),
+    )

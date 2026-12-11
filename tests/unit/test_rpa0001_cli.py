@@ -1,0 +1,95 @@
+"""La consola de RPA0001 de punta a punta, con la configuración en una carpeta temporal."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+from rpa0001.cli import main
+from rpa0001.settings import load
+from rpa_core.runs import ControlState, RunReader, RunRegistry
+from tests.rpa0001_support import write_config
+
+
+def run(config: Path, *args: str) -> int:
+    return main(["--config-dir", str(config), *args])
+
+
+def runs_of(config: Path) -> list[dict]:
+    settings = load("dev", config)
+    return [record.to_contract() for record in RunReader(settings.control_db).changed_since("")]
+
+
+def test_cargar_y_ejecutar_dejan_la_cola_completa_y_el_registro(tmp_path: Path, capsys):
+    config = write_config(tmp_path)
+    assert run(config, "cargar", "--items", "3") == 0
+    assert run(config, "ejecutar", "--items", "2", "--origen", "control_room:ana") == 0
+    out = capsys.readouterr().out
+    assert "cargada con 3 ítems ficticios" in out and "Terminado: 5 completado(s)" in out
+    (record,) = runs_of(config)
+    assert (record["command"], record["origin"], record["status"], record["exit_code"]) == (
+        "ejecutar", "control_room:ana", "TERMINADA", 0)
+    assert record["verdict"] == "OK" and record["progress"]["step"] == "cierre"
+    summary = record["summary"]
+    assert summary["processed"] == {"total": 5, "ok": 5, "negocio": 0, "sistema": 0}
+    assert summary["totals"] == {"Completado": 5} and summary["files"][0]["rows"] == 2
+    assert run(config, "cola") == 0
+    assert "2 Completado" in capsys.readouterr().out
+
+
+def test_las_fallas_cambian_el_codigo_de_salida_y_el_veredicto(tmp_path: Path):
+    config = write_config(tmp_path)
+    assert run(config, "ejecutar", "--negocio", "100") == 5
+    assert run(config, "ejecutar", "--revision", "100") == 3
+    by_code = {record["exit_code"]: record for record in runs_of(config)}
+    assert by_code[5]["verdict"] == "con observaciones" and by_code[5]["summary"]["totals"] == {"No Completado": 5}
+    assert by_code[3]["verdict"] == "con errores" and by_code[3]["summary"]["totals"] == {"En revisión manual": 5}
+    assert run(config, "procesar") == 0  # lo que está en revisión manual no se toma solo
+
+
+def test_con_pausa_no_trabaja(tmp_path: Path, capsys):
+    config = write_config(tmp_path)
+    settings = load("dev", config)
+    ControlState(settings.control_db).set_pause("ana.perez", "mantención")
+    assert run(config, "ejecutar") == 0
+    assert "El robot está en pausa" in capsys.readouterr().out
+    assert not settings.queue_db.exists()  # ni siquiera cargó
+
+
+def test_cola_muestra_los_items_de_una_solicitud(tmp_path: Path, capsys):
+    config = write_config(tmp_path)
+    assert run(config, "cola") == 0
+    assert "todavía no existe" in capsys.readouterr().out
+    run(config, "cargar", "--items", "2")
+    ref = capsys.readouterr().out.split()[1]
+    assert run(config, "cola", "--solicitud", ref) == 0
+    assert "fila    1" in capsys.readouterr().out
+    assert run(config, "cola", "--solicitud", "R-19990101-0001") == 5
+
+
+def test_el_agente_sin_direccion_queda_desactivado(tmp_path: Path, capsys):
+    config = write_config(tmp_path)
+    assert run(config, "agente", "--una-vez") == 0
+    assert "falta control_room.url" in capsys.readouterr().out
+
+
+def test_opciones_invalidas(tmp_path: Path, capsys):
+    config = write_config(tmp_path)
+    assert run(config, "ejecutar", "--negocio", "70", "--revision", "40") == 2  # configuración: EXPCLASS01
+    assert "Las opciones de la simulación no son válidas" in capsys.readouterr().err
+    assert run(config, "secrets", "check", "SPF") == 2
+    assert "la única de este robot es CONTROL_ROOM" in capsys.readouterr().err
+
+
+def test_una_ejecucion_cortada_queda_interrumpida_y_sus_items_se_retoman(tmp_path: Path):
+    config = write_config(tmp_path)
+    run(config, "cargar", "--items", "1")
+    settings = load("dev", config)
+    with closing(sqlite3.connect(settings.queue_db)) as db, db:
+        db.execute("UPDATE queue_item SET status = 'Procesando'")  # la ejecución anterior murió a mitad
+    old = RunRegistry(settings.control_db, pid=1).start("ejecutar", "manual").run_id
+    assert run(config, "procesar") == 0
+    records = {record["run_id"]: record for record in runs_of(config)}
+    assert records[old]["status"] == "INTERRUMPIDA"
+    assert [record["summary"]["processed"]["ok"] for record in records.values() if record["run_id"] != old] == [1]

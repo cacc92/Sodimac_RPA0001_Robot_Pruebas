@@ -1,0 +1,404 @@
+"""Consola de RPA0001: cargar la cola ficticia, trabajarla, mirar la cola y el agente del Control Room.
+
+Códigos de salida (los mismos de RPA00166): 0 bien; 3 quedaron ítems en revisión manual; 5 quedaron ítems No
+Completado por datos inválidos; 1 error; 70 error no controlado; 130 cancelado con Ctrl+C.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import random
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from rpa0001 import PROCESS_CODE, PROCESS_NAME, control_room
+from rpa0001.loader import LOADER, QUEUE_NAME, load_fake_request
+from rpa0001.settings import Settings, SimulationSettings, load
+from rpa0001.worker import (
+    DATA,
+    OK,
+    REVIEW,
+    ROBOT,
+    TECHNICAL,
+    Simulator,
+    WorkSummary,
+    label,
+    manual_review_of,
+    process_items,
+    workable,
+)
+from rpa_core.agent import ControlRoomError
+from rpa_core.cli import (
+    EXIT_BAD_INPUT,
+    EXIT_ERROR,
+    EXIT_EXPCLASS02,
+    EXIT_INTERRUPTED,
+    EXIT_OK,
+    EXIT_UNEXPECTED,
+    add_secret_commands,
+    exit_code_for,
+    operator_identity,
+    run_command,
+)
+from rpa_core.errors import ConfigurationError, RpaError
+from rpa_core.locks import single_instance
+from rpa_core.logs import mask, setup_logging
+from rpa_core.queue import ItemRecord, WorkQueue
+from rpa_core.runs import STEP_LOAD, STEP_WORK, ControlState, PauseState, RunRegistry
+from rpa_core.secrets import WindowsCredentialStore
+from rpa_core.timeutil import from_iso, to_local
+
+log = logging.getLogger(__name__)
+
+ORIGIN_ENV = "RPA_ORIGEN"
+"""Origen de la ejecución si no se indica ``--origen``: programado, manual o control_room:<usuario>."""
+_ORIGIN_MAX = 80
+CANCELLED = "Ejecución cancelada (Ctrl+C)"
+REVIEW_TOTAL = "En revisión manual"
+
+EXIT_LABELS = {
+    EXIT_OK: "OK",
+    EXIT_BAD_INPUT: "Terminó con ítems No Completado por datos inválidos (simulados)",
+    EXIT_EXPCLASS02: "Terminó con ítems en revisión manual (fallas simuladas)",
+    EXIT_ERROR: "Terminó con error",
+    EXIT_UNEXPECTED: "Error no controlado",
+    EXIT_INTERRUPTED: CANCELLED,
+}
+RESULT_TEXT = {OK: "Completado", DATA: "No Completado (EX-N01, dato inválido)", REVIEW: "en revisión manual",
+               TECHNICAL: "falla técnica (EX-S01): se reintenta"}
+
+
+def exit_label(code: int) -> str:
+    return f"{EXIT_LABELS.get(code, 'Terminó con error')} (código {code})"
+
+
+def verdict(code: int, *, open_cases: bool = False) -> str:
+    """«OK», «con observaciones» o «con errores», como en RPA00166."""
+    if code == EXIT_OK:
+        return "con observaciones" if open_cases else "OK"
+    return "con observaciones" if code == EXIT_BAD_INPUT else "con errores"
+
+
+def work_exit_code(summary: WorkSummary) -> int:
+    if summary.revision:
+        return EXIT_EXPCLASS02
+    return EXIT_BAD_INPUT if summary.negocio else EXIT_OK
+
+
+# --- Configuración y opciones --------------------------------------------------------------------------
+
+def _settings(args: argparse.Namespace) -> Settings:
+    return load(args.env, args.config_dir)
+
+
+def _simulation(settings: Settings, args: argparse.Namespace) -> SimulationSettings:
+    """La simulación de la configuración con lo que se cambió al ejecutar (porcentajes y ``--rapido``)."""
+    changes: dict[str, Any] = {}
+    for option, key in (("negocio", "porcentaje_negocio"), ("sistema", "porcentaje_sistema"),
+                        ("revision", "porcentaje_revision")):
+        if getattr(args, option, None) is not None:
+            changes[key] = getattr(args, option)
+    if getattr(args, "rapido", False):
+        changes.update(segundos_min=0.0, segundos_max=0.0)
+    if not changes:
+        return settings.simulacion
+    try:
+        return SimulationSettings.model_validate({**settings.simulacion.model_dump(), **changes})
+    except ValidationError as error:
+        raise ConfigurationError("Las opciones de la simulación no son válidas", detail=str(error)) from None
+
+
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("debe ser un número mayor que cero")
+    return value
+
+
+def _percent(text: str) -> float:
+    value = float(text)
+    if not 0 <= value <= 100:
+        raise argparse.ArgumentTypeError("debe ser un porcentaje entre 0 y 100")
+    return value
+
+
+def _clean_origin(text: str | None) -> str | None:
+    value = (text or "").strip()
+    if not value or len(value) > _ORIGIN_MAX or any(not char.isprintable() for char in value):
+        return None
+    return value
+
+
+def _origin_option(text: str) -> str:
+    value = _clean_origin(text)
+    if value is None:
+        raise argparse.ArgumentTypeError(f"debe ser un texto de una línea de hasta {_ORIGIN_MAX} caracteres")
+    return value
+
+
+def _origin(args: argparse.Namespace) -> str:
+    """Quién lanzó la ejecución: ``--origen``, la variable ``RPA_ORIGEN`` o «manual»."""
+    return getattr(args, "origen", None) or _clean_origin(os.environ.get(ORIGIN_ENV)) or "manual"
+
+
+def _local(iso_text: str | None) -> str:
+    if not iso_text:
+        return "—"
+    try:
+        return f"{to_local(from_iso(iso_text)):%d-%m-%Y %H:%M}"
+    except ValueError:
+        return iso_text
+
+
+# --- Pausa y registro de ejecuciones (Control Room) -----------------------------------------------------
+
+def _pause_state(settings: Settings) -> PauseState | None:
+    """La pausa pedida desde el Control Room, o ``None``. Si no se puede leer, se sigue (con advertencia)."""
+    try:
+        return ControlState(settings.control_db).pause()
+    except Exception as error:
+        log.warning("No se pudo leer la marca de pausa del Control Room: %s", error)
+        return None
+
+
+def _pause_message(pause: PauseState) -> str:
+    reason = f": {pause.reason}" if pause.reason else ""
+    return (f"El robot está en pausa desde el {_local(pause.since)}, pedida por {pause.by} desde el Control "
+            f"Room{reason}.")
+
+
+class RunLog:
+    """La ejecución en ``runtime\\control.db``. Una falla del registro nunca detiene el trabajo: se anota en el log.
+
+    Se abre con el candado del trabajo tomado: así, una ejecución EN_CURSO que quedó de antes (el proceso murió)
+    se marca INTERRUMPIDA sin riesgo de pisar a una que corre.
+    """
+
+    def __init__(self, settings: Settings, command: str, origin: str) -> None:
+        self._db = settings.control_db
+        self.run_id: str | None = None
+        try:
+            self.run_id = RunRegistry(self._db).start(command, origin).run_id
+        except Exception as error:
+            log.warning("No se pudo registrar el inicio de la ejecución para el Control Room: %s", error)
+
+    def step(self, step: str, *, done: int | None = None, total: int | None = None) -> None:
+        if self.run_id is None:
+            return
+        try:
+            RunRegistry(self._db).progress(self.run_id, step, done=done, total=total)
+        except Exception as error:
+            log.warning("No se pudo anotar el avance de la ejecución para el Control Room: %s", error)
+
+    def finish(self, code: int, summary: dict[str, Any]) -> None:
+        if self.run_id is None:
+            return
+        open_cases = bool(summary.get("totals", {}).get(REVIEW_TOTAL) or summary.get("stopped_by_pause"))
+        try:
+            RunRegistry(self._db).finish(self.run_id, exit_code=code, exit_label=exit_label(code),
+                                         verdict=verdict(code, open_cases=open_cases), summary=summary)
+        except Exception as error:
+            log.warning("No se pudo registrar el fin de la ejecución para el Control Room: %s", error)
+
+
+def run_summary(queue: WorkQueue, summary: WorkSummary, files: list[dict[str, Any]],
+                error: str | None = None) -> dict[str, Any]:
+    """El resumen que muestra el Control Room: lo trabajado y cómo quedaron los ítems tomados en esta ejecución."""
+    totals: dict[str, int] = {}
+    for uid in summary.touched:
+        item = queue.item(uid)
+        if item is not None:
+            key = REVIEW_TOTAL if manual_review_of(item) else item.status
+            totals[key] = totals.get(key, 0) + 1
+    return {"files": files, "processed": summary.processed(), "totals": totals, "retries": summary.reintentos,
+            "stopped_by_pause": summary.stopped_by_pause, "error": error}
+
+
+# --- Comandos ------------------------------------------------------------------------------------------
+
+def cmd_cargar(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    count = args.items or settings.simulacion.items_por_carga
+    request = load_fake_request(WorkQueue(settings.queue_db, QUEUE_NAME, actor=LOADER), count,
+                                requested_by=operator_identity())
+    print(f"Solicitud {request.request_ref} cargada con {count} ítems ficticios en la cola «{QUEUE_NAME}».")
+    return EXIT_OK
+
+
+def cmd_cola(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    if not settings.queue_db.is_file():
+        print("La cola todavía no existe: cárguela con «python -m rpa0001 cargar».")
+        return EXIT_OK
+    queue = WorkQueue(settings.queue_db, QUEUE_NAME)
+    if args.solicitud:
+        request = queue.request_by_ref(args.solicitud)
+        if request is None:
+            print(f"No existe la solicitud {args.solicitud} en la cola.")
+            return EXIT_BAD_INPUT
+        print(f"{request.request_ref}: {request.source_name}, cargada el {_local(request.received_at)}")
+        for item in queue.items(request_id=request.request_id):
+            state = f"{item.status}, en revisión manual" if manual_review_of(item) else item.status
+            code = f" ({item.exception_code})" if item.exception_code else ""
+            print(f"  fila {item.row_number:>4}  {item.key:<8}  {state + code:<36}  {item.payload.get('producto', '')}")
+        return EXIT_OK
+    requests = queue.requests(limit=args.limite)
+    if not requests:
+        print("La cola no tiene solicitudes: cargue una con «python -m rpa0001 cargar».")
+    for request in requests:
+        counts = ", ".join(f"{number} {status}"
+                           for status, number in queue.counts(request_id=request.request_id).items() if number)
+        print(f"{request.request_ref}  {_local(request.received_at)}  {request.source_name}: {counts}")
+    return EXIT_OK
+
+
+def cmd_procesar(args: argparse.Namespace) -> int:
+    return _work(args, command="procesar", load=None)
+
+
+def cmd_ejecutar(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    load_count = None if args.sin_cargar or not settings.simulacion.cargar_al_ejecutar else (
+        args.items or settings.simulacion.items_por_carga)
+    return _work(args, command="ejecutar", load=load_count, settings=settings)
+
+
+def _work(args: argparse.Namespace, *, command: str, load: int | None, settings: Settings | None = None) -> int:
+    """Carga una solicitud ficticia (si ``load``) y trabaja los Pendiente, con su registro para el Control Room."""
+    settings = settings or _settings(args)
+    setup_logging(command, log_dir=settings.paths.logs_dir, console=args.verbose)
+    simulator = Simulator(_simulation(settings, args), rng=random.Random())
+    with single_instance(settings.worker_lock, what="el trabajo del robot"):
+        pause = _pause_state(settings)
+        if pause is not None:
+            print(f"{_pause_message(pause)} No se trabaja hasta que se reanude.")
+            return EXIT_OK
+        queue = WorkQueue(settings.queue_db, QUEUE_NAME, actor=ROBOT)
+        run = RunLog(settings, command, _origin(args))
+        summary = WorkSummary()
+        files: list[dict[str, Any]] = []
+        try:
+            if load:
+                run.step(STEP_LOAD)
+                request = load_fake_request(WorkQueue(settings.queue_db, QUEUE_NAME, actor=LOADER), load,
+                                            requested_by=operator_identity())
+                files.append({"name": request.source_name, "result": "Cargada", "request_ref": request.request_ref,
+                              "rows": load, "pending": load, "rejected": 0})
+                print(f"Solicitud {request.request_ref} cargada con {load} ítems ficticios.")
+            run.step(STEP_WORK, done=0, total=len(workable(queue)))
+            process_items(queue, simulator, pause=lambda: _pause_state(settings),
+                          progress=lambda done, total: run.step(STEP_WORK, done=done, total=total),
+                          on_item=_print_item, limit=args.limite, summary=summary)
+        except KeyboardInterrupt:
+            run.finish(EXIT_INTERRUPTED, run_summary(queue, summary, files, error=CANCELLED))
+            raise
+        except Exception as error:
+            code = exit_code_for(error) if isinstance(error, RpaError) else EXIT_UNEXPECTED
+            run.finish(code, run_summary(queue, summary, files, error=mask(f"{type(error).__name__}: {error}")))
+            raise
+        code = work_exit_code(summary)
+        run.finish(code, run_summary(queue, summary, files))
+    _print_summary(summary, code)
+    return code
+
+
+def _print_item(item: ItemRecord, result: str) -> None:
+    print(f"  {label(item)}: {RESULT_TEXT[result]}")
+
+
+def _print_summary(summary: WorkSummary, code: int) -> None:
+    if summary.resumed:
+        print(f"Se retomaron {summary.resumed} ítem(s) que quedaron Procesando de una ejecución que se cortó.")
+    print(f"Terminado: {summary.ok} completado(s), {summary.negocio} con dato inválido, {summary.revision} en "
+          f"revisión manual y {summary.reintentos} reintento(s). {exit_label(code)}.")
+    if summary.stopped_by_pause:
+        print("Se detuvo por la pausa pedida desde el Control Room: el resto queda para cuando se reanude.")
+
+
+def cmd_agente(args: argparse.Namespace) -> int:
+    """Agente del Control Room: envía el latido, la cola y las ejecuciones y aplica los comandos que lleguen."""
+    settings = _settings(args)
+    if not settings.control_room.url:
+        print("El agente del Control Room está desactivado: falta control_room.url en config\\<entorno>.local.toml "
+              "(ver config\\dev.local.toml.ejemplo).")
+        return EXIT_OK
+    setup_logging("agente", log_dir=settings.paths.logs_dir, console=True)
+    agent = control_room.build_agent(settings, control_room.control_room_token(settings))
+    with single_instance(settings.paths.runtime_dir / "agente.lock", what="el agente del Control Room"):
+        if args.una_vez:
+            result = agent.cycle()
+            print(f"Control Room {agent.client.base_url}: {result.summary()}.")
+            try:
+                commands = agent.process_commands(0)
+            except ControlRoomError as error:
+                print(mask(f"No se pudieron pedir los comandos del Control Room: {error}"))
+            else:
+                if commands:
+                    print(f"Comandos del Control Room atendidos: {commands} (el detalle queda en logs\\agente.jsonl).")
+            return EXIT_OK
+        print(f"Agente del Control Room en marcha: envía el estado del robot a {agent.client.base_url} cada "
+              f"{settings.control_room.intervalo_s:g} s y aplica los comandos que lleguen (pausar, reanudar, "
+              "reintentar, cerrar). Nunca toca un sistema real. Ctrl+C lo detiene.")
+        agent.run_forever()
+    return EXIT_OK
+
+
+def _resolve_secret_target(args: argparse.Namespace, alias: str) -> str:
+    if alias.strip().upper() == "CONTROL_ROOM":
+        return _settings(args).control_room.credential_target
+    raise ConfigurationError(f"Credencial desconocida: {alias} (la única de este robot es CONTROL_ROOM)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="rpa0001", description=f"{PROCESS_CODE} - {PROCESS_NAME}: cola ficticia "
+                                     "para probar el Control Room (no toca ningún sistema real)")
+    parser.add_argument("--env", help="entorno: dev, qa o prod (por defecto RPA_ENV o dev)")
+    parser.add_argument("--config-dir", type=Path,
+                        help="carpeta de configuración (por defecto RPA_CONFIG_DIR o la del proyecto)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="muestra los logs en la consola")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="comando")
+
+    cargar = commands.add_parser("cargar", help="carga en la cola una solicitud con ítems ficticios")
+    cargar.add_argument("--items", type=_positive, help="cuántos ítems (por defecto simulacion.items_por_carga)")
+    cargar.set_defaults(handler=cmd_cargar)
+
+    cola = commands.add_parser("cola", help="muestra las últimas solicitudes de la cola o los ítems de una")
+    cola.add_argument("--solicitud", help="referencia de la solicitud: R-AAAAMMDD-NNNN")
+    cola.add_argument("--limite", type=_positive, default=10, help="cuántas solicitudes (por defecto 10)")
+    cola.set_defaults(handler=cmd_cola)
+
+    procesar = commands.add_parser("procesar", help="trabaja los ítems Pendiente de la cola")
+    ejecutar = commands.add_parser("ejecutar", help="todo el proceso: carga una solicitud ficticia y trabaja los "
+                                                    "Pendiente")
+    for work, handler in ((procesar, cmd_procesar), (ejecutar, cmd_ejecutar)):
+        work.add_argument("--limite", type=_positive, help="máximo de ítems a terminar (por defecto, todos)")
+        work.add_argument("--negocio", type=_percent, help="%% de ítems con dato inválido (EX-N01)")
+        work.add_argument("--sistema", type=_percent, help="%% de intentos con falla técnica (EX-S01)")
+        work.add_argument("--revision", type=_percent, help="%% de ítems que quedan en revisión manual (EX-S02)")
+        work.add_argument("--rapido", action="store_true", help="sin demora por ítem")
+        work.add_argument("--origen", type=_origin_option,
+                          help="quién la lanza, para el Control Room: programado, manual o control_room:<usuario> "
+                               "(por defecto RPA_ORIGEN o manual)")
+        work.set_defaults(handler=handler)
+    ejecutar.add_argument("--items", type=_positive, help="ítems de la solicitud que carga (por defecto "
+                                                          "simulacion.items_por_carga)")
+    ejecutar.add_argument("--sin-cargar", action="store_true", help="no carga una solicitud nueva: solo trabaja")
+
+    agente = commands.add_parser("agente", help="agente del Control Room: envía el estado del robot, la cola y las "
+                                                "ejecuciones, y aplica sus comandos")
+    agente.add_argument("--una-vez", action="store_true", help="un solo ciclo y termina (para probar la conexión)")
+    agente.set_defaults(handler=cmd_agente)
+
+    add_secret_commands(commands, store_factory=lambda _args: WindowsCredentialStore(),
+                        resolve_target=_resolve_secret_target)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return run_command(args.handler, args, command_name=args.command)

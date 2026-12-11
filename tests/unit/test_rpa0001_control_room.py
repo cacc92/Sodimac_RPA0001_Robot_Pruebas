@@ -1,0 +1,70 @@
+"""RPA0001 en el Control Room: lo que informa y sus comandos (reintentar y cerrar)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from rpa0001 import control_room
+from rpa0001.control_room import close_item, close_request, manual_review, process_info, retry_item
+from rpa0001.settings import load
+from rpa0001.worker import DATA, EX_CONTROL_ROOM, MANUAL_REVIEW, REVIEW, TECHNICAL, process_items
+from rpa_core.agent import NO_CHANGE, OK, REJECTED, Command
+from rpa_core.errors import ConfigurationError
+from rpa_core.queue import COMPLETED, EXCEPTION, PENDING
+from rpa_core.secrets import MemoryCredentialStore
+from tests.rpa0001_support import ScriptedSimulator, loaded_queue, write_config
+
+
+def command(kind: str, **target: str) -> Command:
+    return Command(command_id="c1", kind=kind, target=dict(target), requested_by="ana.perez",
+                   requested_at="2026-12-11T15:00:00Z", reason="revisado")
+
+
+def test_informa_su_proceso_y_la_revision_manual():
+    info = process_info()
+    assert (info.code, info.name, info.queue) == ("RPA0001", "Robot de pruebas", "RPA0001 - Cola de pruebas")
+    assert manual_review({"status": PENDING, "progress": {MANUAL_REVIEW: "EX-S02: …"}}) == "EX-S02: …"
+    assert manual_review({"status": COMPLETED, "progress": {MANUAL_REVIEW: "EX-S02: …"}}) is None
+
+
+def test_reintentar_solo_items_en_revision_manual(tmp_path: Path):
+    queue, request_id = loaded_queue(tmp_path / "rpa0001.db", 3)
+    process_items(queue, ScriptedSimulator([REVIEW, DATA, TECHNICAL, TECHNICAL, TECHNICAL]))
+    review, data, exhausted = queue.items(request_id=request_id)
+    assert retry_item(command("retry_item"), queue).status == REJECTED
+    assert retry_item(command("retry_item", item_uid=data.item_uid), queue).detail.endswith(
+        "tiene un dato inválido (EX-N01): no se reintenta")
+    for item in (review, exhausted):
+        outcome = retry_item(command("retry_item", item_uid=item.item_uid), queue)
+        assert outcome.status == OK and "quedó Pendiente" in outcome.detail
+        again = queue.item(item.item_uid)
+        assert again.status == PENDING and again.attempts == 0 and MANUAL_REVIEW not in again.progress
+    assert retry_item(command("retry_item", item_uid=review.item_uid), queue).status == REJECTED  # ya no está
+    assert process_items(queue, ScriptedSimulator()).ok == 2  # el robot las toma en la próxima ejecución
+
+
+def test_cerrar_un_item_y_una_solicitud(tmp_path: Path):
+    queue, request_id = loaded_queue(tmp_path / "rpa0001.db", 3)
+    first, _second, _third = queue.items(request_id=request_id)
+    assert close_item(command("close_item", item_uid=first.item_uid), queue).status == OK
+    closed = queue.item(first.item_uid)
+    assert (closed.status, closed.exception_code) == (EXCEPTION, EX_CONTROL_ROOM)
+    assert close_item(command("close_item", item_uid=first.item_uid), queue).status == NO_CHANGE
+    outcome = close_request(command("close_request", request_id=request_id), queue)
+    assert outcome.status == OK and outcome.detail.startswith("2 ítem(s)")
+    assert close_request(command("close_request", request_id=request_id), queue).status == NO_CHANGE
+    assert {item.status for item in queue.items(request_id=request_id)} == {EXCEPTION}
+
+
+def test_el_token_sale_de_la_variable_o_del_administrador_de_credenciales(tmp_path: Path, monkeypatch):
+    settings = load("dev", write_config(tmp_path))
+    monkeypatch.setenv(control_room.TOKEN_ENV, "token-de-la-variable")
+    assert control_room.control_room_token(settings) == "token-de-la-variable"
+    monkeypatch.delenv(control_room.TOKEN_ENV)
+    store = MemoryCredentialStore()
+    store.set("RPA0001/ControlRoom", "rpa0001", "token-guardado")
+    assert control_room.control_room_token(settings, store_factory=lambda: store) == "token-guardado"
+    with pytest.raises(ConfigurationError, match="Falta el token"):
+        control_room.control_room_token(settings, store_factory=MemoryCredentialStore)
