@@ -1,0 +1,54 @@
+# RPA0001 · Robot de pruebas — instrucciones para Claude Code
+
+Robot en Python 3.12 que carga una cola ficticia y completa sus ítems simulando el trabajo, para probar el Control
+Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_ControlRoom_Agente`). Ver README.md.
+
+## Reglas
+
+- Responder en español, claro y breve. El equipo viene de Blue Prism: cola, ítem, Tag y excepción son términos
+  conocidos.
+- **Nunca conectar este robot a un sistema real.** Su gracia es que se puede ejecutar sin riesgo: los datos son
+  inventados (productos, cantidades y precios) y nunca son datos de personas.
+- **No escribir en el repo de RPA00166** (`../Sodimac_RPA00166_Carga_Promociones_Pangui`) sin un pedido explícito.
+  Leerlo sí. `src/rpa_core` es una copia de su framework: si cambia algo genérico aquí, avísele al usuario que
+  quizá convenga llevarlo allá, y anote en el README las diferencias con el original.
+- La cola solo la cambian el robot y los comandos del Control Room (`rpa_core/agent/commands.py`: candado,
+  respaldo, una transacción y bitácora con el usuario).
+- Tokens y claves: nunca en archivos del repo, en logs ni en el chat. Viven en el Administrador de credenciales.
+- Dependencias con versión exacta, publicadas hace al menos 14 días (hoy, las mismas de RPA00166).
+- Git: usar las skills `git-commit` y `git-workflow-and-versioning` de `.claude/skills/`. Commits convencionales en
+  español, separados por tema, solo con la autoría del usuario: sin `Co-Authored-By` ni menciones a Claude o IA.
+  Commit al cerrar una tarea que el usuario encargó; push solo cuando lo pida.
+- Trabajos grandes o reglas nuevas: mostrar primero qué se va a construir y esperar la aprobación.
+
+## Mapa
+
+- `src/rpa_core/`: framework copiado de RPA00166 (cola SQLite, registro de ejecuciones y pausa en `runs.py`,
+  agente del Control Room en `agent/`, candado, credenciales, configuración y logs). No conoce al proceso:
+  `tests/unit/test_architecture.py` lo revisa.
+- `src/rpa0001/`: el proceso.
+  - `settings.py`: `config/dev.toml` y `dev.local.toml` encima (simulación y Control Room).
+  - `loader.py`: la solicitud ficticia (`QUEUE_NAME`, productos inventados).
+  - `worker.py`: el trabajo con fallas simuladas (EX-N01, EX-S01, EX-S02), reintentos, revisión manual, pausa y
+    ejecuciones cortadas.
+  - `control_room.py`: lo que informa al Control Room y sus comandos (reintentar, cerrar ítem o solicitud).
+  - `cli.py`: `cargar`, `cola`, `procesar`, `ejecutar`, `agente` y `secrets`.
+
+## Contratos con otros repos
+
+- Control Room: el contrato del agente (`docs/contrato-agente.md` del repo del Control Room), que implementa
+  `rpa_core/agent`. El paso `trabajo` de las ejecuciones es nuevo: el Control Room lo muestra tal cual hasta que
+  tenga su etiqueta.
+- Agente de escritorio: el comando `python -m rpa0001 agente`, el token en `RPA0001/ControlRoom`, la cola en
+  `runtime/rpa0001.db`, `runtime/control.db`, `logs/agente.jsonl`, `config/dev.local.toml` (`control_room.url`) y
+  los mensajes que lee su `classify_exit` (por ejemplo, «falta control_room.url» y «Falta el token»).
+
+## Comandos
+
+```powershell
+.venv\Scripts\python -m pytest
+.venv\Scripts\python -m ruff check src tests
+.venv\Scripts\python -m rpa0001 ejecutar --rapido --negocio 10 --sistema 20 --revision 5
+```
+
+En macOS: `.venv/bin/python` y el candado de instancia única no funciona (usa `msvcrt`).
