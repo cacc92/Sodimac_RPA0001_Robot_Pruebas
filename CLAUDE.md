@@ -37,8 +37,9 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 ## Contratos con otros repos
 
 - Control Room: el contrato del agente (`docs/contrato-agente.md` del repo del Control Room), que implementa
-  `rpa_core/agent`. El paso `trabajo` de las ejecuciones es nuevo: el Control Room lo muestra tal cual hasta que
-  tenga su etiqueta.
+  `rpa_core/agent`. El Control Room no tiene nada escrito de este robot: sus textos (pasos, qué confirmar antes
+  de reintentar EX-S01 o EX-S02, qué pasa al cerrar, qué datos de una solicitud mostrar) van en
+  `control_room.TEXTS` y los detalles de cada ejecución en `summary.details` (contrato, «Textos del robot»).
 - Agente de escritorio: el comando `python -m rpa0001 agente`, el token en `RPA0001/ControlRoom`, la cola en
   `runtime/rpa0001.db`, `runtime/control.db`, `logs/agente.jsonl`, `config/dev.local.toml` (`control_room.url`) y
   los mensajes que lee su `classify_exit` (por ejemplo, «falta control_room.url» y «Falta el token»).
