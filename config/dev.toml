@@ -1,0 +1,23 @@
+# Configuración del robot de pruebas RPA0001. Lo propio de cada máquina (la dirección del Control Room)
+# va en config\dev.local.toml, que no va a git (ver config\dev.local.toml.ejemplo).
+environment = "dev"
+
+[paths]
+runtime_dir = "runtime"   # cola (rpa0001.db), registro de ejecuciones (control.db), candado y respaldos
+logs_dir = "logs"         # agente.jsonl y un log por comando
+
+[simulacion]
+items_por_carga = 10        # ítems de cada solicitud ficticia
+cargar_al_ejecutar = true   # «ejecutar» carga una solicitud nueva antes de trabajar
+segundos_min = 1.0          # cuánto «trabaja» en cada ítem (al azar entre el mínimo y el máximo)
+segundos_max = 3.0
+max_intentos = 3            # intentos ante una falla técnica antes de dejar el ítem en revisión manual
+# Fallas simuladas, en porcentaje por ítem (0 = apagada). También se cambian al ejecutar:
+# --negocio, --sistema y --revision.
+porcentaje_negocio = 0      # EX-N01: dato inválido, No Completado, no se reintenta
+porcentaje_sistema = 0      # EX-S01: falla técnica, se reintenta hasta max_intentos
+porcentaje_revision = 0     # EX-S02: queda en revisión manual hasta que se reintente desde el Control Room
+
+[control_room]
+credential_target = "RPA0001/ControlRoom"
+intervalo_s = 15

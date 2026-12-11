@@ -1,0 +1,13 @@
+# Entorno y cachés
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Datos del robot: la cola, el registro de ejecuciones, los respaldos y los logs son de cada máquina
+runtime/
+logs/
+
+# Configuración de cada instalación (dirección del Control Room)
+config/*.local.toml

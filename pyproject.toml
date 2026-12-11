@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rpa-pruebas"
+version = "0.1.0"
+description = "RPA0001 Robot de pruebas: carga una cola ficticia y completa sus ítems, sin tocar ningún sistema real"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+# Las mismas versiones fijas de RPA00166 (publicadas hace más de dos semanas cuando se eligieron).
+dependencies = [
+    "pydantic==2.14.2",
+    "pywin32==312; sys_platform == 'win32'",
+    "tzdata==2026.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+    "ruff==0.17.3",
+]
+
+[project.scripts]
+rpa0001 = "rpa0001.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "credman: escribe y borra una credencial de prueba en el Administrador de credenciales de Windows",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "DTZ", "S", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108", "S311", "DTZ001"]
+# Datos inventados al azar para la cola de pruebas: no es criptografía.
+"src/rpa0001/loader.py" = ["S311"]
+"src/rpa0001/worker.py" = ["S311"]
+"src/rpa0001/cli.py" = ["S311"]
