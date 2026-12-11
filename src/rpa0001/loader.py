@@ -53,11 +53,13 @@ def fake_items(count: int, rng: random.Random) -> list[NewItem]:
     return items
 
 
-def load_fake_request(queue: WorkQueue, count: int, *, requested_by: str,
-                      rng: random.Random | None = None) -> RequestRecord:
-    """Registra una solicitud nueva con ``count`` ítems Pendiente, todo en una transacción."""
+def load_fake_request(queue: WorkQueue, count: int, *, rng: random.Random | None = None) -> RequestRecord:
+    """Registra una solicitud nueva con ``count`` ítems Pendiente, todo en una transacción.
+
+    Sus datos (``meta``) viajan al Control Room: solo la cantidad de ítems, nada de quién la cargó.
+    """
     items = fake_items(count, rng or random.Random())
     content = json.dumps([dict(item.payload) for item in items], ensure_ascii=False, sort_keys=True)
     digest = hashlib.sha256(f"{uuid.uuid4().hex}{content}".encode()).hexdigest()  # cada carga es distinta
     return queue.add_request(source=SOURCE, source_name=f"Cola ficticia de {count} ítems", content_sha256=digest,
-                             items=items, meta={"items": count, "cargada_por": requested_by})
+                             items=items, meta={"items": count})

@@ -23,7 +23,7 @@ from typing import Any
 from rpa0001 import PROCESS_CODE, PROCESS_NAME
 from rpa0001.loader import QUEUE_NAME, TAG_PENDING
 from rpa0001.settings import Settings
-from rpa0001.worker import EX_CONTROL_ROOM, EX_DATA, MANUAL_REVIEW, TAG_EXCEPTION, label
+from rpa0001.worker import EX_CONTROL_ROOM, EX_DATA, EX_REVIEW, EX_TECHNICAL, MANUAL_REVIEW, TAG_EXCEPTION, label
 from rpa_core.agent import (
     CLOSE_ITEM,
     CLOSE_REQUEST,
@@ -56,12 +56,29 @@ EVENT_CLOSED = "CERRADO_CONTROL_ROOM"
 OPEN = (PENDING, WORKING)
 
 
+TEXTS: dict[str, Any] = {
+    "steps": {"carga": "Cargando la cola ficticia", "trabajo": "Trabajando en los ítems ficticios"},
+    "review": "Es un ítem ficticio: reinténtelo para que el robot lo vuelva a tomar, o ciérrelo.",
+    "retry": {
+        EX_TECHNICAL: {"confirm": "Revisé el ítem: la falla técnica simulada se puede reintentar.",
+                       "note": "Los intentos vuelven a cero."},
+        EX_REVIEW: {"confirm": "Revisé el ítem ficticio y se puede reintentar.",
+                    "note": "La simulación puede volver a dejarlo en revisión manual."},
+    },
+    "close_item": ["Es un ítem ficticio: cerrarlo no cambia nada fuera del robot."],
+    "close_request": ["Son ítems ficticios: cerrarlos no cambia nada fuera del robot."],
+    "request_meta": {"items": "Ítems cargados"},
+}
+"""Lo que solo sabe este robot y el Control Room muestra tal cual (contrato, «Textos del robot»). Respeta los largos
+del contrato: si no, el Control Room ignora todos los textos."""
+
+
 def process_info() -> ProcessInfo:
     try:
         version = metadata.version(PACKAGE)
     except metadata.PackageNotFoundError:
         version = "desconocida"
-    return ProcessInfo(code=PROCESS_CODE, name=PROCESS_NAME, queue=QUEUE_NAME, version=version)
+    return ProcessInfo(code=PROCESS_CODE, name=PROCESS_NAME, queue=QUEUE_NAME, version=version, texts=TEXTS)
 
 
 def manual_review(item: Mapping[str, Any]) -> str | None:

@@ -42,7 +42,6 @@ from rpa_core.cli import (
     EXIT_UNEXPECTED,
     add_secret_commands,
     exit_code_for,
-    operator_identity,
     run_command,
 )
 from rpa_core.errors import ConfigurationError, RpaError
@@ -206,17 +205,23 @@ class RunLog:
             log.warning("No se pudo registrar el fin de la ejecución para el Control Room: %s", error)
 
 
-def run_summary(queue: WorkQueue, summary: WorkSummary, files: list[dict[str, Any]],
+def run_summary(queue: WorkQueue, summary: WorkSummary, files: list[dict[str, Any]], simulation: SimulationSettings,
                 error: str | None = None) -> dict[str, Any]:
-    """El resumen que muestra el Control Room: lo trabajado y cómo quedaron los ítems tomados en esta ejecución."""
+    """El resumen que muestra el Control Room: lo trabajado, cómo quedaron los ítems tomados y sus detalles."""
     totals: dict[str, int] = {}
     for uid in summary.touched:
         item = queue.item(uid)
         if item is not None:
             key = REVIEW_TOTAL if manual_review_of(item) else item.status
             totals[key] = totals.get(key, 0) + 1
+    details = [{"label": "Fallas simuladas",
+                "value": f"dato inválido {simulation.porcentaje_negocio:g} %, falla técnica "
+                         f"{simulation.porcentaje_sistema:g} %, revisión manual {simulation.porcentaje_revision:g} %"},
+               {"label": "Reintentos por fallas técnicas", "value": str(summary.reintentos)}]
+    if summary.resumed:
+        details.append({"label": "Ítems retomados de una ejecución cortada", "value": str(summary.resumed)})
     return {"files": files, "processed": summary.processed(), "totals": totals, "retries": summary.reintentos,
-            "stopped_by_pause": summary.stopped_by_pause, "error": error}
+            "stopped_by_pause": summary.stopped_by_pause, "error": error, "details": details}
 
 
 # --- Comandos ------------------------------------------------------------------------------------------
@@ -224,8 +229,7 @@ def run_summary(queue: WorkQueue, summary: WorkSummary, files: list[dict[str, An
 def cmd_cargar(args: argparse.Namespace) -> int:
     settings = _settings(args)
     count = args.items or settings.simulacion.items_por_carga
-    request = load_fake_request(WorkQueue(settings.queue_db, QUEUE_NAME, actor=LOADER), count,
-                                requested_by=operator_identity())
+    request = load_fake_request(WorkQueue(settings.queue_db, QUEUE_NAME, actor=LOADER), count)
     print(f"Solicitud {request.request_ref} cargada con {count} ítems ficticios en la cola «{QUEUE_NAME}».")
     return EXIT_OK
 
@@ -272,7 +276,8 @@ def _work(args: argparse.Namespace, *, command: str, load: int | None, settings:
     """Carga una solicitud ficticia (si ``load``) y trabaja los Pendiente, con su registro para el Control Room."""
     settings = settings or _settings(args)
     setup_logging(command, log_dir=settings.paths.logs_dir, console=args.verbose)
-    simulator = Simulator(_simulation(settings, args), rng=random.Random())
+    simulation = _simulation(settings, args)
+    simulator = Simulator(simulation, rng=random.Random())
     with single_instance(settings.worker_lock, what="el trabajo del robot"):
         pause = _pause_state(settings)
         if pause is not None:
@@ -285,8 +290,7 @@ def _work(args: argparse.Namespace, *, command: str, load: int | None, settings:
         try:
             if load:
                 run.step(STEP_LOAD)
-                request = load_fake_request(WorkQueue(settings.queue_db, QUEUE_NAME, actor=LOADER), load,
-                                            requested_by=operator_identity())
+                request = load_fake_request(WorkQueue(settings.queue_db, QUEUE_NAME, actor=LOADER), load)
                 files.append({"name": request.source_name, "result": "Cargada", "request_ref": request.request_ref,
                               "rows": load, "pending": load, "rejected": 0})
                 print(f"Solicitud {request.request_ref} cargada con {load} ítems ficticios.")
@@ -295,14 +299,15 @@ def _work(args: argparse.Namespace, *, command: str, load: int | None, settings:
                           progress=lambda done, total: run.step(STEP_WORK, done=done, total=total),
                           on_item=_print_item, limit=args.limite, summary=summary)
         except KeyboardInterrupt:
-            run.finish(EXIT_INTERRUPTED, run_summary(queue, summary, files, error=CANCELLED))
+            run.finish(EXIT_INTERRUPTED, run_summary(queue, summary, files, simulation, error=CANCELLED))
             raise
         except Exception as error:
             code = exit_code_for(error) if isinstance(error, RpaError) else EXIT_UNEXPECTED
-            run.finish(code, run_summary(queue, summary, files, error=mask(f"{type(error).__name__}: {error}")))
+            run.finish(code, run_summary(queue, summary, files, simulation,
+                                         error=mask(f"{type(error).__name__}: {error}")))
             raise
         code = work_exit_code(summary)
-        run.finish(code, run_summary(queue, summary, files))
+        run.finish(code, run_summary(queue, summary, files, simulation))
     _print_summary(summary, code)
     return code
 

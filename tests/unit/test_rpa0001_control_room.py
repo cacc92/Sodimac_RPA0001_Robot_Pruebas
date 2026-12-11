@@ -68,3 +68,17 @@ def test_el_token_sale_de_la_variable_o_del_administrador_de_credenciales(tmp_pa
     assert control_room.control_room_token(settings, store_factory=lambda: store) == "token-guardado"
     with pytest.raises(ConfigurationError, match="Falta el token"):
         control_room.control_room_token(settings, store_factory=MemoryCredentialStore)
+
+
+def test_los_textos_del_robot_cumplen_los_largos_del_contrato():
+    """Si no, el Control Room ignora todos los textos y muestra los genéricos (contrato, «Textos del robot»)."""
+    texts = process_info().texts
+    assert texts is control_room.TEXTS
+    assert all(len(key) <= 40 and 0 < len(text) <= 80 for key, text in texts["steps"].items())
+    assert set(texts["steps"]) == {"carga", "trabajo"}  # los pasos que anota la consola
+    for key in ("close_item", "close_request"):
+        assert len(texts[key]) <= 5 and all(0 < len(text) <= 300 for text in texts[key])
+    assert 0 < len(texts["review"]) <= 300
+    assert set(texts["retry"]) == {"EX-S01", "EX-S02"}  # las revisiones manuales de la simulación
+    assert all(0 < len(entry["confirm"]) <= 200 and len(entry["note"]) <= 500 for entry in texts["retry"].values())
+    assert texts["request_meta"] == {"items": "Ítems cargados"}

@@ -52,5 +52,5 @@ class ScriptedSimulator(Simulator):
 def loaded_queue(db: Path, count: int = 3) -> tuple[WorkQueue, str]:
     """Una cola con una solicitud ficticia de ``count`` ítems; devuelve la cola y el ``request_id``."""
     queue = WorkQueue(db, QUEUE_NAME, actor="ROBOT")
-    request = load_fake_request(queue, count, requested_by="prueba@equipo", rng=random.Random(7))
+    request = load_fake_request(queue, count, rng=random.Random(7))
     return queue, request.request_id

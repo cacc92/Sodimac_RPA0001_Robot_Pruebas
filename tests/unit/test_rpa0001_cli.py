@@ -34,6 +34,9 @@ def test_cargar_y_ejecutar_dejan_la_cola_completa_y_el_registro(tmp_path: Path, 
     summary = record["summary"]
     assert summary["processed"] == {"total": 5, "ok": 5, "negocio": 0, "sistema": 0}
     assert summary["totals"] == {"Completado": 5} and summary["files"][0]["rows"] == 2
+    assert summary["details"] == [
+        {"label": "Fallas simuladas", "value": "dato inválido 0 %, falla técnica 0 %, revisión manual 0 %"},
+        {"label": "Reintentos por fallas técnicas", "value": "0"}]
     assert run(config, "cola") == 0
     assert "2 Completado" in capsys.readouterr().out
 

@@ -11,10 +11,10 @@ from rpa_core.queue import PENDING, WorkQueue
 
 def test_carga_una_solicitud_con_items_ficticios_pendientes(tmp_path: Path):
     queue = WorkQueue(tmp_path / "rpa0001.db", QUEUE_NAME)
-    request = load_fake_request(queue, 4, requested_by="ana@SRV-RPA03", rng=random.Random(3))
+    request = load_fake_request(queue, 4, rng=random.Random(3))
     assert request.request_ref.startswith("R-") and request.source == "simulada"
     assert request.source_name == "Cola ficticia de 4 ítems"
-    assert request.meta == {"items": 4, "cargada_por": "ana@SRV-RPA03"}
+    assert request.meta == {"items": 4}  # viaja al Control Room: nada de quién la cargó
     items = queue.items(request_id=request.request_id)
     assert [item.row_number for item in items] == [1, 2, 3, 4]
     assert {item.status for item in items} == {PENDING} and {item.tag for item in items} == {TAG_PENDING}
@@ -26,8 +26,8 @@ def test_carga_una_solicitud_con_items_ficticios_pendientes(tmp_path: Path):
 
 def test_cada_carga_es_una_solicitud_distinta(tmp_path: Path):
     queue = WorkQueue(tmp_path / "rpa0001.db", QUEUE_NAME)
-    first = load_fake_request(queue, 2, requested_by="ana", rng=random.Random(1))
-    second = load_fake_request(queue, 2, requested_by="ana", rng=random.Random(1))  # mismos datos
+    first = load_fake_request(queue, 2, rng=random.Random(1))
+    second = load_fake_request(queue, 2, rng=random.Random(1))  # mismos datos
     assert first.request_ref != second.request_ref and first.content_sha256 != second.content_sha256
 
 
