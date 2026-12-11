@@ -60,12 +60,18 @@ COMMANDS_RETRY_S = 1800
 
 @dataclass(frozen=True)
 class ProcessInfo:
-    """Lo que el proceso informa de sí mismo en el latido."""
+    """Lo que el proceso informa de sí mismo en el latido.
+
+    ``texts`` es lo que solo sabe el proceso (nombres de sus pasos, qué confirmar antes de reintentar cada código
+    de revisión manual, qué pasa al pausar o cerrar...): el Control Room no tiene escrito nada de un proceso y lo
+    muestra tal cual (contrato, «Textos del robot»).
+    """
 
     code: str
     name: str
     queue: str
     version: str
+    texts: Mapping[str, Any] | None = None
 
 
 @dataclass
@@ -286,7 +292,8 @@ class Agent:
         return {
             "agent": {"version": self.version, "host": self.host, "pid": self.pid, "started_at": self._started_at},
             "process": {"code": self.process.code, "name": self.process.name, "queue": self.process.queue,
-                        "version": self.process.version},
+                        "version": self.process.version,
+                        **({"texts": dict(self.process.texts)} if self.process.texts else {})},
             "state": state,
             "sent_at": to_iso(self._clock.now()),
         }

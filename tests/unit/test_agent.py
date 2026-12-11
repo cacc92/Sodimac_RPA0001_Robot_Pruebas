@@ -7,6 +7,7 @@ salir de la máquina y la garantía de que el agente nunca escribe en las bases 
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import sqlite3
 from collections.abc import Iterator
@@ -402,3 +403,14 @@ def _contents(path: Path) -> tuple[bytes, bytes]:
     """La base y su WAL. Al leer, SQLite puede crear un WAL vacío: no tiene datos, cuenta como sin WAL."""
     wal = Path(f"{path}-wal")
     return path.read_bytes(), wal.read_bytes() if wal.exists() else b""
+
+
+def test_el_latido_lleva_los_textos_del_proceso_si_los_tiene(robot: SimpleNamespace, room: FakeControlRoom):
+    """Lo que solo sabe el proceso (contrato, «Textos del robot»): el Control Room no tiene nada escrito de él."""
+    texts = {"steps": {"spf": "Trabajando en el SPF"}, "review": "Revíselo en el SPF antes de decidir."}
+    client = ControlRoomClient(room.url, TOKEN, timeout_s=5)
+    agent = Agent(client, QueueReader(robot.queue.db_path, QUEUE), RunReader(robot.runs.db_path),
+                  dataclasses.replace(PROCESS, texts=texts), clock=robot.clock, host=HOST, pid=4321)
+    agent.cycle()
+    (beat,) = room.heartbeats
+    assert beat["process"]["texts"] == texts
