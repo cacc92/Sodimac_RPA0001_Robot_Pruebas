@@ -3,6 +3,8 @@
 Cada ``interval_s`` hace un ciclo (contrato ``docs/contrato-agente.md`` del Control Room):
 
 1. ``POST /heartbeat`` con el estado del robot; la respuesta trae las marcas de agua del Control Room.
+   El latido dice hasta qué ``hist_id`` llega la base de la cola y cuál es: si la base se creó de nuevo
+   o se restauró, el Control Room vacía su copia y responde la marca en 0 (se envía todo otra vez).
 2. ``POST /queue`` con la bitácora nueva desde ``queue_hist_id``, en lotes de ``batch`` filas, con la
    fila completa de cada ítem tocado, las solicitudes nuevas o cambiadas y, una vez por ciclo, la lista
    completa de solicitudes (para que el Control Room borre las que ya no existen).
@@ -258,9 +260,11 @@ class Agent:
     def _state(self) -> tuple[dict[str, Any], bool]:
         error: str | None = None
         schema: int | None = None
+        last_hist_id: int | None = None
+        db_id: str | None = None
         try:
             with self.queue.snapshot() as snapshot:
-                schema = snapshot.schema()
+                schema, last_hist_id, db_id = snapshot.schema(), snapshot.last_hist_id(), snapshot.db_id()
         except QueueNotFoundError:
             error = "La base de la cola no existe todavía (el robot no ha cargado ningún archivo)"
         except sqlite3.Error as exc:
@@ -285,6 +289,8 @@ class Agent:
             "queue_schema": schema,
             "queue_ok": error is None,
             "error": error,
+            "queue_last_hist_id": last_hist_id,  # con estos dos el Control Room nota una base creada de nuevo
+            "queue_db_id": db_id,
         }
         return state, error is None
 

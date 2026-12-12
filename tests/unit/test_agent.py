@@ -11,6 +11,7 @@ import dataclasses
 import re
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -99,6 +100,7 @@ def test_el_latido_lleva_el_estado_del_robot_con_el_formato_del_contrato(robot, 
                                "version": "0.1.0"}
     state = beat["state"]
     assert (state["paused"], state["queue_schema"], state["queue_ok"], state["error"]) == (False, 2, True, None)
+    assert state["queue_last_hist_id"] == 1 and re.fullmatch(r"[0-9a-f]{64}", state["queue_db_id"])
     assert state["current_run"]["run_id"] == run.run_id
     assert state["current_run"]["progress"] == {"step": "spf", "done": 1, "total": 3}
     assert ISO.match(beat["sent_at"])
@@ -115,6 +117,7 @@ def test_sin_base_de_cola_el_latido_lo_informa_y_no_envia_la_cola(tmp_path, robo
 
     state = room.heartbeats[0]["state"]
     assert state["queue_ok"] is False and "no existe todavía" in state["error"]
+    assert state["queue_last_hist_id"] is None and state["queue_db_id"] is None
     assert str(tmp_path) not in state["error"]
     assert room.calls_to("queue") == [] and result.queue_ok is False
     assert not (tmp_path / "no").exists()  # ni la cola ni el registro se crean
@@ -258,6 +261,61 @@ def test_un_control_room_vaciado_recibe_todo_otra_vez(robot, room):
 
     assert room.queue_hist_id == 2 and set(room.items) == {f"{request_id}:2", f"{request_id}:3"}
     assert list(room.requests) == [request_id] and list(room.runs) == [run.run_id]
+
+
+def _recreate(robot: SimpleNamespace) -> WorkQueue:
+    """La base de la cola se borra y el robot la crea de nuevo (una instalación nueva sin copiar ``runtime``)."""
+    for path in robot.queue.db_path.parent.glob(f"{robot.queue.db_path.name}*"):
+        path.unlink()
+    robot.queue = WorkQueue(robot.queue.db_path, QUEUE, clock=robot.clock)
+    return robot.queue
+
+
+def test_con_la_base_recreada_el_control_room_vuelve_a_tener_todos_los_items(robot, room):
+    """El caso del 2026-12-11: la copia seguía en la marca de la base vieja y mostraba la solicitud sin ítems."""
+    _load(robot.queue, "a.xlsx", 6)
+    agent = _agent(robot, room)
+    agent.cycle()
+    assert room.queue_hist_id == 6
+    new = _load(_recreate(robot), "b.xlsx", 3)  # la base nueva llega hasta hist_id 3
+
+    result = agent.cycle()
+
+    assert room.queue_resets == 1
+    assert list(room.requests) == [new] and set(room.items) == {f"{new}:2", f"{new}:3", f"{new}:4"}
+    assert room.queue_hist_id == result.queue_hist_id == 3
+    assert [call["after_hist_id"] for call in room.calls_to("queue")] == [0, 0]
+
+
+def test_una_base_recreada_que_ya_paso_la_marca_tambien_llega_completa(robot, room):
+    """Sin la identidad de la base, el agente enviaría solo lo que pasa de la marca y faltarían ítems."""
+    _load(robot.queue, "a.xlsx", 2)
+    agent = _agent(robot, room)
+    agent.cycle()
+    new = _load(_recreate(robot), "b.xlsx", 5)  # hasta hist_id 5: ya pasó la marca (2)
+
+    agent.cycle()
+
+    assert room.queue_resets == 1
+    assert set(room.items) == {f"{new}:{row}" for row in range(2, 7)} and room.queue_hist_id == 5
+
+
+def test_la_base_copiada_a_otra_maquina_sigue_desde_la_marca(robot, room, tmp_path):
+    """Una copia de la base es la misma base: el Control Room no reinicia nada y el agente sigue desde la marca."""
+    request_id = _load(robot.queue, "a.xlsx", 3)
+    _agent(robot, room).cycle()
+    copy = tmp_path / "maquina nueva" / "rpa00166.db"
+    copy.parent.mkdir()
+    with closing(sqlite3.connect(robot.queue.db_path)) as source, closing(sqlite3.connect(copy)) as target:
+        source.backup(target)
+    robot.queue = WorkQueue(copy, QUEUE, clock=robot.clock)
+    robot.queue.update_item(f"{request_id}:2", event="CODIGO_LEIDO", progress={"codigo": 215001})
+
+    _agent(robot, room).cycle()  # el agente de la máquina nueva
+
+    assert room.queue_resets == 0
+    assert [call["after_hist_id"] for call in room.calls_to("queue")] == [0, 3]
+    assert room.items[f"{request_id}:2"]["progress"] == {"codigo": 215001}
 
 
 # --- ejecuciones -------------------------------------------------------------------------------------

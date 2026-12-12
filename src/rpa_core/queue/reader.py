@@ -5,11 +5,14 @@
 - ``snapshot`` abre una sola transacción de lectura: todo lo que se lee dentro ve el mismo estado de
   la base, aunque el robot escriba mientras tanto.
 - Si la base todavía no existe, no la crea: levanta ``QueueNotFoundError``.
+- Dice hasta qué ``hist_id`` llega la base y cuál es (``last_hist_id``, ``db_id``): con eso el Control Room
+  nota que la base se creó de nuevo y vuelve a pedir la cola completa.
 - Conoce las tablas de ``work_queue``: si cambian, este módulo cambia con ellas.
 """
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
@@ -62,6 +65,39 @@ class QueueSnapshot:
     def schema(self) -> int:
         """Versión de las tablas de la cola (``PRAGMA user_version``)."""
         return int(self._connection.execute("PRAGMA user_version").fetchone()[0])
+
+    def last_hist_id(self) -> int:
+        """El mayor ``hist_id`` que entregó la base, aunque su fila ya no esté (0 si todavía no hay bitácora).
+
+        Sale de ``sqlite_sequence``: ``item_history`` es ``AUTOINCREMENT``, así que para la misma base nunca
+        baja. Es de toda la base, no solo de esta cola, porque los ``hist_id`` los numera la base. Si el Control
+        Room tiene una marca mayor, su copia viene de otra base (contrato, ``queue_last_hist_id``).
+        """
+        if not self._ready:
+            return 0
+        top = 0
+        if has_table(self._connection, "sqlite_sequence"):
+            row = self._connection.execute("SELECT seq FROM sqlite_sequence WHERE name = 'item_history'").fetchone()
+            top = int(row[0] or 0) if row is not None else 0
+        latest = self._connection.execute("SELECT MAX(hist_id) FROM item_history").fetchone()[0]
+        return max(top, int(latest or 0))
+
+    def db_id(self) -> str | None:
+        """Identidad de la base: el SHA-256 de la primera fila de su bitácora (``None`` si todavía no hay).
+
+        La bitácora solo crece, así que la identidad no cambia mientras sea la misma base, aunque se copie a
+        otra máquina. Una base creada de nuevo tiene otra: cada ``item_uid`` lleva el ``request_id`` al azar de
+        su solicitud (contrato, ``queue_db_id``).
+        """
+        if not self._ready:
+            return None
+        row = self._connection.execute(
+            "SELECT hist_id, item_uid, at FROM item_history ORDER BY hist_id LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        first = f"{row['hist_id']}\n{row['item_uid']}\n{row['at']}"
+        return hashlib.sha256(first.encode("utf-8")).hexdigest()
 
     def requests(self) -> list[RequestRecord]:
         """Todas las solicitudes de la cola, de la más antigua a la más reciente."""

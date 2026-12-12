@@ -1,7 +1,9 @@
 """Control Room falso para probar el agente: un servidor HTTP en 127.0.0.1 que cumple el contrato v1.
 
 Guarda en memoria lo que recibe y aplica las marcas de agua como el Control Room real: ``POST /queue``
-con otra marca responde 409, la lista ``request_ids`` borra las solicitudes que faltan, etc.
+con otra marca responde 409, la lista ``request_ids`` borra las solicitudes que faltan, y un latido que
+muestra que la base de la cola cambió (su último ``hist_id`` va atrás de la marca, u otra identidad) vacía
+la copia de la cola y responde la marca en 0 (``queue_resets`` cuenta cuántas veces).
 ``fail_next`` fuerza una respuesta de error para la próxima llamada a un recurso.
 
 Comandos (fase 2): ``queue_command`` deja un comando para entregar; ``GET /commands?wait=N`` responde
@@ -26,6 +28,8 @@ class FakeControlRoom:
     def __init__(self, token: str = TOKEN) -> None:
         self.token = token
         self.queue_hist_id = 0
+        self.queue_db_id: str | None = None
+        self.queue_resets = 0
         self.runs_updated_at = ""
         self.requests: dict[str, dict[str, Any]] = {}
         self.items: dict[str, dict[str, Any]] = {}
@@ -79,7 +83,7 @@ class FakeControlRoom:
     def reset(self) -> None:
         """Como un Control Room restaurado sin datos: el agente debe enviar todo de nuevo."""
         with self._lock:
-            self.queue_hist_id, self.runs_updated_at = 0, ""
+            self.queue_hist_id, self.runs_updated_at, self.queue_db_id = 0, "", None
             self.requests.clear()
             self.items.clear()
             self.history.clear()
@@ -102,6 +106,7 @@ class FakeControlRoom:
     def _answer(self, resource: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if resource == "heartbeat":
             self.heartbeats.append(body)
+            self._check_queue_source(body.get("state") or {})
             return 200, {"server_time": body.get("sent_at"), "robot_id": "rpa00166",
                          "queue_hist_id": self.queue_hist_id, "runs_updated_at": self.runs_updated_at}
         if resource == "queue":
@@ -114,6 +119,23 @@ class FakeControlRoom:
         if resource.startswith("commands/") and resource.endswith("/result"):
             return self._command_result(unquote(resource[len("commands/"):-len("/result")]), body)
         return 404, {"error": "no_existe"}
+
+    def _check_queue_source(self, state: dict[str, Any]) -> None:
+        """Contrato, «Si la base de la cola cambió»: si la copia ya no viene de la base del robot, la vacía."""
+        if not state.get("queue_ok", True):
+            return
+        last, db_id = state.get("queue_last_hist_id"), state.get("queue_db_id")
+        ahead = last is not None and self.queue_hist_id > last
+        other = db_id is not None and self.queue_db_id is not None and db_id != self.queue_db_id
+        if ahead or other:
+            self.queue_hist_id = 0
+            self.requests.clear()
+            self.items.clear()
+            self.history.clear()
+            self.queue_resets += 1
+            self.queue_db_id = db_id
+        elif db_id is not None and self.queue_db_id is None:
+            self.queue_db_id = db_id
 
     def _queue(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if body["after_hist_id"] != self.queue_hist_id:
