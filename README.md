@@ -111,4 +111,7 @@ Para probar la conexión sin el agente de escritorio: `.venv\Scripts\python -m r
 
 `src\rpa_core` es una copia del framework de RPA00166 (repo `Sodimac_RPA00166_Carga_Promociones_Pangui`) con
 solo lo que usa un robot sin navegador. Las diferencias con el original: sin los comandos `login-gate`, el paso de
-ejecución `trabajo` y el texto del candado de los comandos («el trabajo del robot»). `src\rpa0001` es el proceso.
+ejecución `trabajo` y el texto del candado de los comandos («el trabajo del robot»). Además, el latido del agente
+dice hasta qué `hist_id` llega la base de la cola y cuál es (`queue_last_hist_id` y `queue_db_id`, que lee
+`rpa_core/queue/reader.py`): así el Control Room nota una base creada de nuevo y vuelve a pedir la cola completa.
+RPA00166 todavía no lo tiene. `src\rpa0001` es el proceso.
