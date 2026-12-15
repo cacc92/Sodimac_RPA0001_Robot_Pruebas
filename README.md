@@ -83,6 +83,19 @@ próxima ejecución lo retoma.
 
 Para probar la conexión sin el agente de escritorio: `.venv\Scripts\python -m rpa0001 agente --una-vez`.
 
+## Datos personales
+
+Cada ítem lleva en `personal` un teléfono **ficticio** que sale de su fila (`+56 9 0000 0001`, `+56 9 0000 0002`…),
+para probar cómo el Control Room muestra, busca y anonimiza los datos personales. Es lo único que viaja como dato
+personal (contrato del agente, «Datos personales»): `payload`, `progress`, `meta`, los detalles y la bitácora nunca
+los llevan.
+
+El agente aplica los plazos que el Control Room entrega en cada latido (por omisión, 90 y 365 días), como máximo una
+vez por hora: a los X días de terminado un ítem borra su `personal` y a los Y días borra cada solicitud cuyos ítems
+terminaron todos, con sus ítems y su bitácora. Los ítems Pendiente y Procesando no se tocan. Los respaldos de los
+comandos del Control Room (`runtime\respaldos\`) también los tienen: los de más de 30 días se borran al aplicar el
+próximo comando.
+
 ## Códigos de salida
 
 | Código | Significado |
@@ -97,7 +110,8 @@ Para probar la conexión sin el agente de escritorio: `.venv\Scripts\python -m r
 
 ## Dónde quedan las cosas
 
-- `runtime\rpa0001.db`: la cola. `runtime\control.db`: las ejecuciones, la pausa y el diario de comandos.
+- `runtime\rpa0001.db`: la cola. `runtime\control.db`: las ejecuciones, la pausa, el diario de comandos y los plazos
+  de los datos personales (los últimos que entregó el Control Room y cuándo se aplicaron).
   `runtime\respaldos\`: la copia de la cola antes de cada comando del Control Room que la cambia.
 - `logs\`: un archivo JSONL por comando (`agente.jsonl`, `ejecutar.jsonl`, `procesar.jsonl`).
 - `runtime\`, `logs\` y `config\*.local.toml` no van a git.
@@ -111,4 +125,6 @@ Para probar la conexión sin el agente de escritorio: `.venv\Scripts\python -m r
 
 `src\rpa_core` es una copia del framework de RPA00166 (repo `Sodimac_RPA00166_Carga_Promociones_Pangui`) con
 solo lo que usa un robot sin navegador. Las diferencias con el original: sin los comandos `login-gate`, el paso de
-ejecución `trabajo` y el texto del candado de los comandos («el trabajo del robot»). `src\rpa0001` es el proceso.
+ejecución `trabajo`, el texto del candado de los comandos («el trabajo del robot») y los datos personales de los
+ítems (`personal`, la versión 3 de la cola y la 3 de `control.db`, y los plazos que aplica el agente), que todavía no
+están en RPA00166. `src\rpa0001` es el proceso.

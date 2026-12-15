@@ -8,7 +8,7 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 - Responder en español, claro y breve. El equipo viene de Blue Prism: cola, ítem, Tag y excepción son términos
   conocidos.
 - **Nunca conectar este robot a un sistema real.** Su gracia es que se puede ejecutar sin riesgo: los datos son
-  inventados (productos, cantidades y precios) y nunca son datos de personas.
+  inventados (productos, cantidades, precios y un teléfono ficticio por ítem) y nunca son datos de personas.
 - **No escribir en el repo de RPA00166** (`../Sodimac_RPA00166_Carga_Promociones_Pangui`) sin un pedido explícito.
   Leerlo sí. `src/rpa_core` es una copia de su framework: si cambia algo genérico aquí, avísele al usuario que
   quizá convenga llevarlo allá, y anote en el README las diferencias con el original.
@@ -28,7 +28,7 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
   `tests/unit/test_architecture.py` lo revisa.
 - `src/rpa0001/`: el proceso.
   - `settings.py`: `config/dev.toml` y `dev.local.toml` encima (simulación y Control Room).
-  - `loader.py`: la solicitud ficticia (`QUEUE_NAME`, productos inventados).
+  - `loader.py`: la solicitud ficticia (`QUEUE_NAME`, productos inventados y el teléfono ficticio de `personal`).
   - `worker.py`: el trabajo con fallas simuladas (EX-N01, EX-S01, EX-S02), reintentos, revisión manual, pausa y
     ejecuciones cortadas.
   - `control_room.py`: lo que informa al Control Room y sus comandos (reintentar, cerrar ítem o solicitud).
@@ -39,7 +39,8 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 - Control Room: el contrato del agente (`docs/contrato-agente.md` del repo del Control Room), que implementa
   `rpa_core/agent`. El Control Room no tiene nada escrito de este robot: sus textos (pasos, qué confirmar antes
   de reintentar EX-S01 o EX-S02, qué pasa al cerrar, qué datos de una solicitud mostrar) van en
-  `control_room.TEXTS` y los detalles de cada ejecución en `summary.details` (contrato, «Textos del robot»).
+  `control_room.TEXTS` y los detalles de cada ejecución en `summary.details` (contrato, «Textos del robot»). Un dato
+  personal solo viaja en `personal` del ítem, y el agente aplica sus plazos en la cola (contrato, «Datos personales»).
 - Agente de escritorio: el comando `python -m rpa0001 agente`, el token en `RPA0001/ControlRoom`, la cola en
   `runtime/rpa0001.db`, `runtime/control.db`, `logs/agente.jsonl`, `config/dev.local.toml` (`control_room.url`) y
   los mensajes que lee su `classify_exit` (por ejemplo, «falta control_room.url» y «Falta el token»).
