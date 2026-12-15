@@ -76,7 +76,7 @@ def test_los_textos_del_robot_cumplen_los_largos_del_contrato():
     assert texts is control_room.TEXTS
     assert all(len(key) <= 40 and 0 < len(text) <= 80 for key, text in texts["steps"].items())
     assert set(texts["steps"]) == {"carga", "trabajo"}  # los pasos que anota la consola
-    for key in ("close_item", "close_request"):
+    for key in ("close_item", "close_request", "stop"):
         assert len(texts[key]) <= 5 and all(0 < len(text) <= 300 for text in texts[key])
     assert 0 < len(texts["review"]) <= 300
     assert set(texts["retry"]) == {"EX-S01", "EX-S02"}  # las revisiones manuales de la simulación

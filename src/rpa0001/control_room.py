@@ -67,6 +67,8 @@ TEXTS: dict[str, Any] = {
     },
     "close_item": ["Es un ítem ficticio: cerrarlo no cambia nada fuera del robot."],
     "close_request": ["Son ítems ficticios: cerrarlos no cambia nada fuera del robot."],
+    "stop": ["Es un robot de pruebas: el ítem que estaba trabajando vuelve a Pendiente al partir la próxima"
+             " ejecución."],
     "request_meta": {"items": "Ítems cargados"},
 }
 """Lo que solo sabe este robot y el Control Room muestra tal cual (contrato, «Textos del robot»). Respeta los largos
