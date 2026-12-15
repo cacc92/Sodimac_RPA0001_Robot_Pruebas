@@ -44,6 +44,12 @@ py -3.12 -m venv .venv
 
 Los valores por omisión están en `config\dev.toml`, sección `[simulacion]`.
 
+El robot declara dos tareas en el Control Room: **cargar** (una solicitud ficticia) y **trabajar** (los ítems
+pendientes). «Ejecutar ahora» y cada programación del calendario marcan una o las dos, y `ejecutar` las recibe en la
+variable `RPA_TAREAS` (por ejemplo, `RPA_TAREAS=cargar`): mandan sobre `--sin-cargar` y sobre `[simulacion]`, y el
+detalle de la ejecución dice cuáles corrió. Una tarea que no existe termina con error, sin trabajar. Sin
+`RPA_TAREAS` hace lo de siempre.
+
 ## Fallas simuladas
 
 | Código | Qué pasa | Cómo se resuelve |
