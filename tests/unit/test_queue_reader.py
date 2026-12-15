@@ -34,7 +34,7 @@ def test_lee_solicitudes_bitacora_e_items_de_su_cola(tmp_path, clock):
     queue.update_item(f"{request_id}:3", event="CODIGO_LEIDO", progress={"codigo": 215001})
 
     with QueueReader(queue.db_path, QUEUE).snapshot() as snapshot:
-        assert snapshot.schema() == 2
+        assert snapshot.schema() == 3
         assert [request.request_id for request in snapshot.requests()] == [request_id]
         history = snapshot.history_after(0, 100)
         assert [row["event"] for row in history] == ["CREADO", "CREADO", "CREADO", "CODIGO_LEIDO"]
@@ -128,3 +128,16 @@ def test_la_identidad_de_la_base_sigue_en_una_copia_y_cambia_si_la_base_se_crea_
     with QueueReader(queue.db_path, QUEUE).snapshot() as snapshot:
         assert snapshot.db_id() not in (None, first)
         assert snapshot.last_hist_id() == 3
+
+
+def test_la_identidad_guardada_manda_sobre_la_primera_fila_de_la_bitacora(tmp_path, clock):
+    """La guarda ``WorkQueue`` antes de borrar bitácora; sin ella (o en una base de la versión 2) se calcula."""
+    queue = _queue(tmp_path, clock)
+    _load(queue)
+    with QueueReader(queue.db_path, QUEUE).snapshot() as snapshot:
+        computed = snapshot.db_id()
+    with closing(sqlite3.connect(queue.db_path)) as connection, connection:
+        connection.execute("INSERT INTO queue_meta (key, value) VALUES ('db_id', 'identidad-guardada')")
+
+    with QueueReader(queue.db_path, QUEUE).snapshot() as snapshot:
+        assert snapshot.db_id() == "identidad-guardada" != computed

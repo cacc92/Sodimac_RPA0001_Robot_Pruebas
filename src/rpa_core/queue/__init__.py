@@ -11,6 +11,7 @@ from rpa_core.queue.work_queue import (
     ItemRecord,
     NewItem,
     RequestRecord,
+    RetentionResult,
     StaleItemError,
     WorkQueue,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "QueueReader",
     "QueueSnapshot",
     "RequestRecord",
+    "RetentionResult",
     "StaleItemError",
     "WorkQueue",
 ]

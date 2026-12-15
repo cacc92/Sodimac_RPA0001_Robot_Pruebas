@@ -2,16 +2,20 @@
 
 Cubre el latido, la sincronización de la cola por marcas de agua (lotes, solo lo nuevo, solicitudes
 cambiadas o borradas), las ejecuciones, cada respuesta de error del contrato, los datos que no deben
-salir de la máquina y la garantía de que el agente nunca escribe en las bases del robot.
+salir de la máquina, los plazos de los datos personales y la garantía de que el agente sin ``control.db``
+nunca escribe en las bases del robot.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import json
+import logging
 import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,8 +33,8 @@ from rpa_core.agent import (
 )
 from rpa_core.errors import ConfigurationError
 from rpa_core.logs import mask
-from rpa_core.queue import PENDING, NewItem, QueueReader, WorkQueue
-from rpa_core.runs import STEP_SPF, RunReader, RunRegistry
+from rpa_core.queue import COMPLETED, PENDING, NewItem, QueueReader, RetentionResult, WorkQueue
+from rpa_core.runs import STEP_SPF, ControlState, PersonalDataState, RunReader, RunRegistry
 from tests.fake_control_room import TOKEN, FakeControlRoom
 from tests.support import PAYLOAD
 
@@ -57,16 +61,18 @@ def robot(tmp_path: Path, clock) -> SimpleNamespace:
 
 
 def _agent(robot: SimpleNamespace, room: FakeControlRoom, *, batch: int = 500, token: str = TOKEN,
-           sleep=None, manual_review=None) -> Agent:
+           sleep=None, manual_review=None, control: ControlState | None = None, hook=None) -> Agent:
     client = ControlRoomClient(room.url, token, timeout_s=5)
     return Agent(client, QueueReader(robot.queue.db_path, QUEUE), RunReader(robot.runs.db_path), PROCESS,
-                 manual_review=manual_review, batch=batch, clock=robot.clock, sleep=sleep, host=HOST, pid=4321)
+                 manual_review=manual_review, batch=batch, clock=robot.clock, sleep=sleep, host=HOST, pid=4321,
+                 control=control, on_personal_data_retention=hook)
 
 
-def _load(queue: WorkQueue, name: str, rows: int, *, meta: dict | None = None) -> str:
+def _load(queue: WorkQueue, name: str, rows: int, *, meta: dict | None = None, personal: bool = False) -> str:
     request = queue.add_request(source="carpeta", source_name=name, content_sha256=name,
                                 original_path=f"C:\\RPA\\runtime\\solicitudes\\{name}",
-                                items=[NewItem(row, f"SKU{row}", PAYLOAD, action="CREAR")
+                                items=[NewItem(row, f"SKU{row}", PAYLOAD, action="CREAR",
+                                               personal={"Teléfono": f"+56 9 0000 {row:04d}"} if personal else None)
                                        for row in range(2, 2 + rows)])
     if meta:
         queue.update_request(request.request_id, meta=meta)
@@ -99,7 +105,7 @@ def test_el_latido_lleva_el_estado_del_robot_con_el_formato_del_contrato(robot, 
     assert beat["process"] == {"code": "RPA00166", "name": "Carga Promociones Pangui", "queue": QUEUE,
                                "version": "0.1.0"}
     state = beat["state"]
-    assert (state["paused"], state["queue_schema"], state["queue_ok"], state["error"]) == (False, 2, True, None)
+    assert (state["paused"], state["queue_schema"], state["queue_ok"], state["error"]) == (False, 3, True, None)
     assert state["queue_last_hist_id"] == 1 and re.fullmatch(r"[0-9a-f]{64}", state["queue_db_id"])
     assert state["current_run"]["run_id"] == run.run_id
     assert state["current_run"]["progress"] == {"step": "spf", "done": 1, "total": 3}
@@ -146,7 +152,7 @@ def test_la_primera_sincronizacion_envia_todo_en_lotes_encadenados(robot, room):
     assert (result.queue_batches, result.history_sent, result.requests_sent) == (3, 10, 2)
     assert set(calls[0]) == {"queue", "schema", "after_hist_id", "up_to_hist_id", "requests", "request_ids",
                              "items", "history"}
-    assert calls[0]["queue"] == QUEUE and calls[0]["schema"] == 2
+    assert calls[0]["queue"] == QUEUE and calls[0]["schema"] == 3
 
 
 def test_despues_solo_envia_lo_nuevo_y_la_lista_de_solicitudes_en_cada_ciclo(robot, room):
@@ -472,3 +478,193 @@ def test_el_latido_lleva_los_textos_del_proceso_si_los_tiene(robot: SimpleNamesp
     agent.cycle()
     (beat,) = room.heartbeats
     assert beat["process"]["texts"] == texts
+
+
+# --- datos personales --------------------------------------------------------------------------------
+
+
+def _control(robot: SimpleNamespace) -> ControlState:
+    return ControlState(robot.runs.db_path, clock=robot.clock)
+
+
+def _finish(robot: SimpleNamespace, request_id: str, rows: int = 1) -> None:
+    for row in range(2, 2 + rows):
+        robot.queue.update_item(f"{request_id}:{row}", event="LISTO", status=COMPLETED)
+
+
+def test_los_datos_personales_viajan_tal_cual_solo_en_personal_y_en_null_al_anonimizarlos(robot, room, caplog):
+    personal = {"Teléfono": "+56 9 0000 0002", "Perfil": "C:\\Users\\juan.perez"}
+    request = robot.queue.add_request(source="carpeta", source_name="a.xlsx", content_sha256="a", items=[
+        NewItem(2, "SKU2", PAYLOAD, personal=personal), NewItem(3, "SKU3", PAYLOAD)])
+    uid = f"{request.request_id}:2"
+    robot.queue.update_item(uid, event="LISTO", status=COMPLETED, progress={"etapa": "lista"}, detail="Avisado")
+    seen: list[set[str]] = []
+    agent = _agent(robot, room, control=_control(robot), manual_review=lambda item: seen.append(set(item)))
+
+    with caplog.at_level(logging.DEBUG):
+        agent.cycle()
+
+    (call,) = room.calls_to("queue")
+    sent = {item["item_uid"]: item for item in call["items"]}
+    assert sent[uid]["personal"] == personal  # tal cual: ocultar el usuario de Windows es solo para las rutas
+    assert sent[f"{request.request_id}:3"]["personal"] is None
+    rest = {**call, "items": [{key: value for key, value in item.items() if key != "personal"}
+                              for item in call["items"]]}
+    for text in (json.dumps(rest, ensure_ascii=False), json.dumps(room.heartbeats, ensure_ascii=False), caplog.text):
+        assert "0000 0002" not in text and "juan.perez" not in text  # ni payload, ni bitácora, ni latido, ni log
+    assert seen and all("personal" not in keys for keys in seen)  # la revisión manual no los recibe
+
+    robot.clock.advance(days=91)
+    agent.cycle()  # aplica los 90 días del Control Room
+    room.reset()  # el Control Room pide la cola completa de nuevo
+    agent.cycle()
+
+    assert room.items[uid]["personal"] is None and room.items[uid]["progress"] == {"etapa": "lista"}
+    assert robot.queue.item(uid).personal_cleared_at == "2027-02-18T12:00:00Z"
+
+
+def test_el_agente_guarda_los_plazos_y_los_aplica_como_maximo_una_vez_por_hora(robot, room):
+    room.personal_data = {"anonymize_after_days": 30, "delete_after_days": 60}
+    control = _control(robot)
+    _load(robot.queue, "a.xlsx", 1)
+    agent = _agent(robot, room, control=control)
+
+    first = agent.cycle()
+    robot.clock.advance(minutes=59)
+    second = agent.cycle()
+    robot.clock.advance(minutes=1)
+    third = agent.cycle()
+
+    assert first.retention == third.retention == RetentionResult() and second.retention is None
+    assert control.personal_data() == PersonalDataState(30, 60, "2026-11-19T13:00:00Z")
+    robot.clock.advance(minutes=30)
+    assert _agent(robot, room, control=_control(robot)).cycle().retention is None  # reiniciado: recuerda la hora
+    robot.clock.advance(minutes=30)
+    assert _agent(robot, room, control=_control(robot)).cycle().retention == RetentionResult()
+
+
+def test_sin_plazos_del_control_room_usa_90_y_365_dias(robot, room):
+    room.personal_data = None  # un Control Room anterior no los entrega
+    old = _load(robot.queue, "vieja.xlsx", 1, personal=True)
+    _finish(robot, old)
+    robot.clock.advance(days=275)
+    new = _load(robot.queue, "nueva.xlsx", 1, personal=True)
+    _finish(robot, new)
+    robot.clock.advance(days=91)  # la vieja terminó hace 366 días y la nueva, hace 91
+    control = _control(robot)
+
+    result = _agent(robot, room, control=control).cycle()
+
+    assert result.retention == RetentionResult(anonymized_items=1, deleted_requests=1, deleted_items=1,
+                                               deleted_request_ids=(old,))
+    assert robot.queue.request(old) is None and robot.queue.item(f"{new}:2").personal is None
+    assert list(room.requests) == [new]
+    assert control.personal_data().anonymize_after_days is None  # no llegó nada que guardar
+
+
+@pytest.mark.parametrize("invalid", [
+    {"anonymize_after_days": 0, "delete_after_days": 60},
+    {"anonymize_after_days": 60, "delete_after_days": 60},
+    {"anonymize_after_days": "30", "delete_after_days": 60},
+    {"anonymize_after_days": True, "delete_after_days": 60},
+    {"anonymize_after_days": 30},
+    [30, 60],
+])
+def test_unos_plazos_invalidos_se_ignoran_y_quedan_los_ultimos_validos(robot, room, caplog, invalid):
+    room.personal_data = {"anonymize_after_days": 30, "delete_after_days": 60}
+    request_id = _load(robot.queue, "a.xlsx", 1, personal=True)
+    _finish(robot, request_id)
+    _agent(robot, room, control=_control(robot)).cycle()  # guarda 30 y 60
+    room.personal_data = invalid
+    robot.clock.advance(days=31)
+    restarted = _agent(robot, room, control=_control(robot))
+
+    with caplog.at_level(logging.WARNING):
+        result = restarted.cycle()
+        restarted.cycle()
+
+    assert result.retention.anonymized_items == 1  # con los 30 días guardados, no con los 90 por omisión
+    saved = _control(robot).personal_data()
+    assert (saved.anonymize_after_days, saved.delete_after_days) == (30, 60)
+    assert caplog.text.count("plazos de datos personales inválidos") == 1  # una vez, no en cada ciclo
+
+
+def test_el_agente_llama_al_gancho_del_proceso_con_los_limites_y_las_solicitudes_borradas(robot, room):
+    room.personal_data = {"anonymize_after_days": 30, "delete_after_days": 60}
+    old = _load(robot.queue, "vieja.xlsx", 2)
+    _finish(robot, old, rows=2)
+    robot.clock.advance(days=61)
+    calls: list[tuple[datetime, datetime, list[str]]] = []
+    agent = _agent(robot, room, control=_control(robot), hook=lambda *args: calls.append(args))
+
+    agent.cycle()
+    agent.cycle()  # en la misma hora no se vuelve a llamar
+
+    now = robot.clock.now()
+    assert calls == [(now - timedelta(days=30), now - timedelta(days=60), [old])]
+
+
+def test_una_falla_en_la_cola_no_detiene_el_ciclo_y_se_reintenta_en_una_hora(robot, room, caplog, monkeypatch):
+    _load(robot.queue, "a.xlsx", 2)
+    attempts: list[datetime] = []
+
+    def locked(self, now, anonymize_after_days, delete_after_days):
+        attempts.append(now)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(WorkQueue, "apply_personal_data_retention", locked)
+    calls: list[tuple] = []
+    control = _control(robot)
+    agent = _agent(robot, room, control=control, hook=lambda *args: calls.append(args))
+
+    with caplog.at_level(logging.ERROR):
+        result = agent.cycle()
+        agent.cycle()  # en la misma hora no se reintenta
+        robot.clock.advance(hours=1)
+        agent.cycle()
+
+    assert result.retention is None and room.queue_hist_id == 2  # la cola se envió igual
+    assert len(attempts) == 2 and calls == []  # si la cola falla, no se llama al gancho
+    assert caplog.text.count("No se pudieron aplicar los plazos") == 2
+    assert control.personal_data().applied_at is None
+
+
+def test_una_falla_del_gancho_se_anota_y_el_ciclo_sigue(robot, room, caplog):
+    _load(robot.queue, "a.xlsx", 1)
+    control = _control(robot)
+
+    def hook(*args):
+        raise RuntimeError("no se pudo borrar la copia del archivo")
+
+    with caplog.at_level(logging.ERROR):
+        result = _agent(robot, room, control=control, hook=hook).cycle()
+
+    assert result.retention == RetentionResult() and room.queue_hist_id == 1
+    assert "El proceso no pudo limpiar sus datos personales" in caplog.text
+    assert control.personal_data().applied_at == "2026-11-19T12:00:00Z"
+
+
+def test_borrar_solicitudes_vencidas_no_reinicia_la_copia_del_control_room(robot, room):
+    room.personal_data = {"anonymize_after_days": 30, "delete_after_days": 60}
+    old = _load(robot.queue, "vieja.xlsx", 2)
+    _finish(robot, old, rows=2)
+    agent = _agent(robot, room, control=_control(robot))
+    agent.cycle()
+    robot.clock.advance(days=61)
+    new = _load(robot.queue, "nueva.xlsx", 1)
+
+    deleted = agent.cycle().retention  # borra la vieja, con las primeras filas de la bitácora
+    agent.cycle()
+
+    assert deleted.deleted_request_ids == (old,)
+    assert room.queue_resets == 0 and len({beat["state"]["queue_db_id"] for beat in room.heartbeats}) == 1
+    assert list(room.requests) == [new] and set(room.items) == {f"{new}:2"} and room.queue_hist_id == 5
+
+
+def test_sin_control_db_el_agente_no_aplica_los_plazos(robot, room):
+    request_id = _load(robot.queue, "a.xlsx", 1, personal=True)
+    _finish(robot, request_id)
+    robot.clock.advance(days=400)
+
+    assert _agent(robot, room).cycle().retention is None
+    assert robot.queue.item(f"{request_id}:2").personal is not None and robot.queue.request(request_id) is not None

@@ -1,5 +1,5 @@
 """runtime/control.db: registro de ejecuciones (inicio, avance, fin, interrumpidas, lectura sin escribir),
-marca de pausa y diario de comandos del Control Room."""
+marca de pausa, diario de comandos del Control Room y plazos de los datos personales."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from rpa_core.runs import (
     STEP_SPF,
     ControlState,
     PauseState,
+    PersonalDataState,
     RunReader,
     RunRegistry,
 )
@@ -196,6 +197,7 @@ def test_una_base_de_la_fase_1_se_migra_sin_perder_las_ejecuciones(tmp_path, clo
     with sqlite3.connect(registry.db_path) as connection:  # como quedó una base de la fase 1
         connection.execute("DROP TABLE pause")
         connection.execute("DROP TABLE command_journal")
+        connection.execute("DROP TABLE personal_data")
         connection.execute("PRAGMA user_version = 1")
     path = registry.db_path
     reader = RunReader(path)
@@ -217,3 +219,34 @@ def test_el_lector_ve_la_pausa_sin_escribir(tmp_path, clock):
     assert pause.to_contract() == {"since": "2026-12-07T12:40:00Z", "by": "ana.perez", "reason": "Mantención"}
     assert control.db_path.read_bytes() == before
     assert RunReader(tmp_path / "no-existe.db").pause() is None
+
+
+def test_los_plazos_de_los_datos_personales_quedan_en_control_db(tmp_path, clock):
+    path = tmp_path / "runtime" / "control.db"
+    control = ControlState(path, clock=clock)
+    assert control.personal_data() == PersonalDataState()  # nunca llegaron ni se aplicaron
+
+    control.mark_personal_data_applied(clock.now())
+    control.save_personal_data(30, 60)
+    control.save_personal_data(45, 400)
+
+    assert ControlState(path, clock=clock).personal_data() == PersonalDataState(45, 400, "2026-12-07T12:40:00Z")
+
+
+def test_una_base_de_la_fase_2_suma_los_plazos_sin_perder_la_pausa_ni_el_diario(tmp_path, clock):
+    import sqlite3
+
+    path = tmp_path / "control.db"
+    control = ControlState(path, clock=clock)
+    control.set_pause("ana.perez", "prueba")
+    control.record_command("c1", "pause", "ok", "en pausa")
+    with sqlite3.connect(path) as connection:  # como quedó una base de la fase 2
+        connection.execute("DROP TABLE personal_data")
+        connection.execute("PRAGMA user_version = 2")
+
+    migrated = ControlState(path, clock=clock)
+
+    assert migrated.pause().by == "ana.perez" and migrated.command_result("c1").status == "ok"
+    assert migrated.personal_data() == PersonalDataState()
+    migrated.save_personal_data(90, 365)
+    assert migrated.personal_data().delete_after_days == 365

@@ -1,4 +1,4 @@
-"""Registro de ejecuciones del robot, marca de pausa y diario de comandos del Control Room.
+"""Registro de ejecuciones del robot, marca de pausa, diario de comandos y plazos de los datos personales.
 
 - Vive en una base aparte de la cola (``runtime/control.db``), con sus propias migraciones
   (``PRAGMA user_version``), en WAL y con ``synchronous=FULL``, como la cola.
@@ -6,6 +6,8 @@
   con ``RunRegistry``; las lee el agente del Control Room con ``RunReader``, que nunca escribe.
 - La pausa y el diario de comandos los escribe el agente con ``ControlState`` cuando aplica un comando
   del Control Room; ``ejecutar`` y ``procesar`` leen la pausa al partir y entre casos.
+- Los plazos de los datos personales que entrega el Control Room y la última vez que se aplicaron también los
+  escribe el agente con ``ControlState``: así valen aunque se reinicie (contrato, «Datos personales»).
 - Una falla del registro nunca debe detener al robot: los llamadores la atrapan y la anotan en el log.
 - ``RunRegistry.start`` marca INTERRUMPIDA toda ejecución EN_CURSO anterior de la misma máquina. Solo es
   correcto bajo el candado de instancia única (``rpa_core.locks.single_instance``): tenerlo garantiza
@@ -24,6 +26,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +81,14 @@ _MIGRATIONS: dict[int, str] = {
         status     TEXT NOT NULL,
         detail     TEXT,
         applied_at TEXT NOT NULL
+    );
+    """,
+    3: """
+    CREATE TABLE personal_data (
+        id                   INTEGER PRIMARY KEY CHECK (id = 1),
+        anonymize_after_days INTEGER,
+        delete_after_days    INTEGER,
+        applied_at           TEXT
     );
     """,
 }
@@ -142,6 +153,19 @@ class CommandResult:
     status: str
     detail: str | None
     applied_at: str
+
+
+@dataclass(frozen=True)
+class PersonalDataState:
+    """Plazos de los datos personales guardados en ``control.db`` (contrato, «Datos personales»).
+
+    Los plazos son ``None`` si el Control Room nunca los entregó (el agente usa los de omisión) y ``applied_at``,
+    si el agente todavía no los aplica.
+    """
+
+    anonymize_after_days: int | None = None
+    delete_after_days: int | None = None
+    applied_at: str | None = None
 
 
 class _ControlDb:
@@ -291,9 +315,9 @@ class RunRegistry(_ControlDb):
 
 
 class ControlState(_ControlDb):
-    """Pausa del robot y diario de comandos del Control Room, en ``db_path`` (lo crea si no existe).
+    """Pausa del robot, diario de comandos y plazos de los datos personales, en ``db_path`` (lo crea si no existe).
 
-    Lo escribe el agente al aplicar un comando; ``ejecutar`` y ``procesar`` solo leen la pausa.
+    Lo escribe el agente al aplicar un comando o los plazos; ``ejecutar`` y ``procesar`` solo leen la pausa.
     """
 
     def __init__(self, db_path: Path, *, clock: Clock | None = None) -> None:
@@ -340,6 +364,36 @@ class ControlState(_ControlDb):
             )
             row = connection.execute("SELECT * FROM command_journal WHERE command_id = ?", (command_id,)).fetchone()
         return _command_result(row)
+
+    def personal_data(self) -> PersonalDataState:
+        """Los últimos plazos válidos que entregó el Control Room y cuándo se aplicaron por última vez."""
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT anonymize_after_days, delete_after_days, applied_at FROM personal_data WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            return PersonalDataState()
+        return PersonalDataState(anonymize_after_days=row["anonymize_after_days"],
+                                 delete_after_days=row["delete_after_days"], applied_at=row["applied_at"])
+
+    def save_personal_data(self, anonymize_after_days: int, delete_after_days: int) -> None:
+        """Guarda los plazos que entregó el Control Room (quien llama ya los validó)."""
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT INTO personal_data (id, anonymize_after_days, delete_after_days) VALUES (1, ?, ?)"
+                " ON CONFLICT (id) DO UPDATE SET anonymize_after_days = excluded.anonymize_after_days,"
+                " delete_after_days = excluded.delete_after_days",
+                (anonymize_after_days, delete_after_days),
+            )
+
+    def mark_personal_data_applied(self, at: datetime) -> None:
+        """Anota cuándo se aplicaron los plazos en la cola (el agente los aplica como máximo una vez por hora)."""
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT INTO personal_data (id, applied_at) VALUES (1, ?)"
+                " ON CONFLICT (id) DO UPDATE SET applied_at = excluded.applied_at",
+                (to_iso(at),),
+            )
 
 
 class RunReader:

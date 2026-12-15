@@ -1,7 +1,10 @@
-"""Arma los cuerpos del contrato con los registros de la cola, sin datos personales.
+"""Arma los cuerpos del contrato con los registros de la cola.
 
-- La cola no guarda la columna B (Responsable) ni direcciones de correo: ``payload`` y ``progress``
-  viajan sin cambios, como dice el contrato.
+- Los datos personales solo viajan en ``personal`` de cada ítem (contrato, «Datos personales»), tal cual, o
+  ``null`` si no tiene o ya se anonimizaron. Nunca en ``payload``, ``progress``, ``meta``, los detalles ni la
+  bitácora: la cola no guarda la columna B (Responsable) ni direcciones de correo, así que ``payload`` y
+  ``progress`` viajan sin cambios, como dice el contrato. La función de revisión manual del proceso recibe el
+  ítem sin ``personal``: su motivo no puede llevarlos.
 - En ``meta``, cada valor de texto que sea una ruta absoluta se reduce al nombre del archivo.
   ``original_path`` (la copia en ``runtime\\solicitudes``) no se envía.
 - En los textos libres (detalle de la solicitud, excepción del ítem, detalle de la bitácora) se oculta
@@ -21,7 +24,8 @@ from typing import Any
 from rpa_core.queue.work_queue import ItemRecord, RequestRecord
 
 ManualReview = Callable[[Mapping[str, Any]], str | None]
-"""Función del proceso: recibe el ítem del contrato y devuelve el motivo de la revisión manual o ``None``."""
+"""Función del proceso: recibe el ítem del contrato (sin ``personal``) y devuelve el motivo de la revisión manual o
+``None``."""
 
 _ABSOLUTE_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
 _USER_DIRS = (
@@ -93,6 +97,7 @@ def item_payload(record: ItemRecord, manual_review: ManualReview | None = None) 
     }
     reason = manual_review(item) if manual_review is not None else None
     item["manual_review"] = hide_user_dirs(str(reason)) if reason else None
+    item["personal"] = dict(record.personal) if record.personal else None  # tal cual: sin ocultar rutas ni nada
     return item
 
 

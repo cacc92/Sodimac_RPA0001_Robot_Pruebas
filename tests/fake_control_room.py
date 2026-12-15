@@ -5,6 +5,8 @@ con otra marca responde 409, la lista ``request_ids`` borra las solicitudes que 
 muestra que la base de la cola cambió (su último ``hist_id`` va atrás de la marca, u otra identidad) vacía
 la copia de la cola y responde la marca en 0 (``queue_resets`` cuenta cuántas veces).
 ``fail_next`` fuerza una respuesta de error para la próxima llamada a un recurso.
+El latido responde los plazos de los datos personales (``personal_data``: 90 y 365 días, como el Control Room por
+omisión); con ``personal_data = None`` responde como un Control Room anterior, sin ellos.
 
 Comandos (fase 2): ``queue_command`` deja un comando para entregar; ``GET /commands?wait=N`` responde
 apenas hay uno (espera larga) y los entrega; ``POST /commands/{id}/result`` anota cada resultado
@@ -42,6 +44,7 @@ class FakeControlRoom:
         self.known_commands: set[str] = set()
         self.results: dict[str, list[dict[str, Any]]] = {}
         self.commands_supported = True
+        self.personal_data: Any = {"anonymize_after_days": 90, "delete_after_days": 365}
         self._lock = threading.Lock()
         self._commands_ready = threading.Condition(self._lock)
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(self))
@@ -107,8 +110,11 @@ class FakeControlRoom:
         if resource == "heartbeat":
             self.heartbeats.append(body)
             self._check_queue_source(body.get("state") or {})
-            return 200, {"server_time": body.get("sent_at"), "robot_id": "rpa00166",
-                         "queue_hist_id": self.queue_hist_id, "runs_updated_at": self.runs_updated_at}
+            answer = {"server_time": body.get("sent_at"), "robot_id": "rpa00166",
+                      "queue_hist_id": self.queue_hist_id, "runs_updated_at": self.runs_updated_at}
+            if self.personal_data is not None:
+                answer["personal_data"] = self.personal_data
+            return 200, answer
         if resource == "queue":
             return self._queue(body)
         if resource == "runs":

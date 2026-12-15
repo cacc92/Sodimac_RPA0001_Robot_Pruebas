@@ -316,3 +316,13 @@ def test_sin_ejecutor_el_agente_duerme_como_antes(robot, room):
     assert delays == [15]
     assert agent.process_commands(0) == 0
     assert not [1 for path, *_ in room.calls if path == "commands"]
+
+
+def test_con_ejecutor_el_agente_aplica_los_plazos_con_su_control_db(robot, room):
+    """Sin pasarle ``control``: usa el ``ControlState`` del ejecutor, que ya escribe en ``control.db``."""
+    agent = _agent(robot, room)
+
+    result = agent.cycle()
+
+    assert agent.control is robot.control and result.retention is not None
+    assert robot.control.personal_data().applied_at == "2026-12-07T16:05:12Z"

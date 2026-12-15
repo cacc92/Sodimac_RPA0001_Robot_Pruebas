@@ -5,23 +5,31 @@
   un Tag, la excepción si la hubo y los datos del caso en JSON. Su identidad es solicitud + fila.
 - Una solicitud entra completa o no entra: todo se escribe en una sola transacción
   (WAL + synchronous=FULL, así sobrevive a un corte de luz).
-- ``item_history`` es una bitácora de solo inserción.
+- ``item_history`` es una bitácora de solo inserción: sus filas solo se borran con su solicitud, al vencer el
+  plazo de los datos personales.
 - ``progress`` guarda el avance del trabajo de cada ítem (por ejemplo, el código de la promoción ya
   creada), para retomarlo después de una caída sin repetir pasos que no se pueden deshacer.
+- ``personal`` guarda los datos personales del ítem (por ejemplo, el teléfono al que se avisó), aparte de
+  ``payload``: es lo único que viaja al Control Room como dato personal (contrato, «Datos personales»).
+  ``apply_personal_data_retention`` los anonimiza a los X días de terminado el ítem y borra las solicitudes
+  terminadas hace más de Y días. Antes de borrar bitácora guarda la identidad de la base en ``queue_meta``.
 - Los instantes se guardan en UTC; la referencia de la solicitud usa la fecha de Chile.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from rpa_core.dbutil import has_table
 from rpa_core.errors import ConfigurationError, RpaError
 from rpa_core.timeutil import Clock, SystemClock, to_iso, to_local
 
@@ -30,6 +38,13 @@ WORKING = "Procesando"
 COMPLETED = "Completado"
 EXCEPTION = "No Completado"
 STATUSES = (PENDING, WORKING, COMPLETED, EXCEPTION)
+
+PERSONAL_MAX_PAIRS, PERSONAL_NAME_MAX, PERSONAL_VALUE_MAX = 20, 80, 300
+"""Topes de ``personal`` en el contrato: pares, largo del nombre y largo del valor."""
+DB_ID_KEY = "db_id"
+"""Clave de ``queue_meta`` con la identidad de la base (``queue_db_id`` del contrato)."""
+_MAX_PARAMS = 500
+"""Valores por consulta ``IN (...)`` (SQLite acepta hasta 999 parámetros en versiones antiguas)."""
 
 _MIGRATIONS: dict[int, str] = {
     1: """
@@ -85,6 +100,15 @@ _MIGRATIONS: dict[int, str] = {
     2: """
     ALTER TABLE queue_item ADD COLUMN progress_json TEXT NOT NULL DEFAULT '{}';
     """,
+    3: """
+    ALTER TABLE queue_item ADD COLUMN personal_json TEXT;
+    ALTER TABLE queue_item ADD COLUMN personal_cleared_at TEXT;
+
+    CREATE TABLE queue_meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    """,
 }
 
 
@@ -116,6 +140,12 @@ class NewItem:
     tag: str | None = None
     exception_code: str | None = None
     exception_detail: str | None = None
+    personal: Mapping[str, str] | None = None
+    """Datos personales del ítem, por ejemplo ``{"Teléfono": "+56 9 …"}``: el único lugar donde van (nunca en
+    ``payload``). Hasta 20 pares; el nombre es un texto de 1 a 80 caracteres y el valor, uno de hasta 300."""
+
+    def __post_init__(self) -> None:
+        _check_personal(self.personal)
 
 
 @dataclass(frozen=True)
@@ -151,6 +181,20 @@ class ItemRecord:
     finished_at: str | None
     progress: dict[str, Any] = field(default_factory=dict)
     """Avance del trabajo (lo escribe el proceso con ``update_item``)."""
+    personal: dict[str, str] | None = None
+    """Datos personales del ítem (``None`` si no tiene o si ya se anonimizaron)."""
+    personal_cleared_at: str | None = None
+    """Cuándo se anonimizaron sus datos personales (``None`` si no se han anonimizado)."""
+
+
+@dataclass(frozen=True)
+class RetentionResult:
+    """Lo que hizo ``apply_personal_data_retention``: cantidades e identificadores, nunca datos personales."""
+
+    anonymized_items: int = 0
+    deleted_requests: int = 0
+    deleted_items: int = 0
+    deleted_request_ids: tuple[str, ...] = ()
 
 
 class WorkQueue:
@@ -211,13 +255,15 @@ class WorkQueue:
                     raise ConfigurationError(f"Estatus de ítem inválido: {item.status!r}")
                 item_uid = f"{request_id}:{item.row_number}"
                 finished_at = received_at if item.status in (COMPLETED, EXCEPTION) else None
+                personal = json.dumps(dict(item.personal), ensure_ascii=False) if item.personal else None
                 connection.execute(
                     "INSERT INTO queue_item (item_uid, queue, request_id, row_number, item_key, status, tag, action,"
-                    " exception_code, exception_detail, payload_json, created_at, finished_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " exception_code, exception_detail, payload_json, created_at, finished_at, personal_json)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (item_uid, self.queue_name, request_id, item.row_number, item.key, item.status, item.tag,
                      item.action, item.exception_code, item.exception_detail,
-                     json.dumps(dict(item.payload), ensure_ascii=False, default=str), received_at, finished_at),
+                     json.dumps(dict(item.payload), ensure_ascii=False, default=str), received_at, finished_at,
+                     personal),
                 )
                 connection.execute(
                     "INSERT INTO item_history (item_uid, at, actor, event, status_before, status_after, detail)"
@@ -446,6 +492,57 @@ class WorkQueue:
         found = dict(self._query(sql + " GROUP BY status", tuple(params)))
         return {status: int(found.get(status, 0)) for status in STATUSES}
 
+    def apply_personal_data_retention(
+        self, now: datetime, anonymize_after_days: int, delete_after_days: int
+    ) -> RetentionResult:
+        """Aplica los plazos de los datos personales en esta cola, en una sola transacción (contrato, «Datos
+        personales»).
+
+        - **Borrar:** cada solicitud sin ítems Pendiente ni Procesando, con todos sus ítems terminados y el último
+          término de hace más de ``delete_after_days`` días (una sin ítems cuenta desde ``received_at``), se borra
+          con sus ítems y su bitácora. El Control Room la saca de su copia cuando deja de venir en ``request_ids``.
+        - Antes de borrar bitácora guarda la identidad de la base en ``queue_meta``: si no, al borrar la primera
+          fila cambiaría ``queue_db_id`` y el Control Room vaciaría su copia.
+        - **Anonimizar:** a cada ítem que queda, terminado (Completado o No Completado) hace más de
+          ``anonymize_after_days`` días (``finished_at``), se le borra ``personal`` y se anota cuándo en
+          ``personal_cleared_at``. El resto del ítem queda y la bitácora no cambia: el Control Room borra lo suyo
+          con el mismo plazo.
+
+        Los ítems Pendiente o Procesando (incluidos los que esperan revisión manual) no se tocan. Con plazos sin
+        sentido (``anonymize_after_days < 1`` o ``delete_after_days <= anonymize_after_days``) no hace nada.
+        """
+        if anonymize_after_days < 1 or delete_after_days <= anonymize_after_days:
+            return RetentionResult()
+        anonymize_before = to_iso(now - timedelta(days=anonymize_after_days))
+        delete_before = to_iso(now - timedelta(days=delete_after_days))
+        deleted_items = 0
+        with self._transaction() as connection:
+            expired = [row["request_id"] for row in connection.execute(
+                "SELECT r.request_id FROM request r WHERE r.queue = ?"
+                " AND NOT EXISTS (SELECT 1 FROM queue_item q WHERE q.request_id = r.request_id"
+                " AND (q.status IN (?, ?) OR q.finished_at IS NULL))"
+                " AND COALESCE((SELECT MAX(q.finished_at) FROM queue_item q WHERE q.request_id = r.request_id),"
+                " r.received_at) < ? ORDER BY r.received_at, r.request_ref",
+                (self.queue_name, PENDING, WORKING, delete_before),
+            ).fetchall()]
+            if expired:
+                _keep_db_id(connection)
+            for start in range(0, len(expired), _MAX_PARAMS):
+                chunk = expired[start:start + _MAX_PARAMS]
+                where = f"request_id IN ({', '.join('?' for _ in chunk)})"  # solo marcas ?
+                uids = f"SELECT item_uid FROM queue_item WHERE {where}"  # noqa: S608
+                connection.execute(f"DELETE FROM item_history WHERE item_uid IN ({uids})", chunk)  # noqa: S608
+                deleted_items += connection.execute(f"DELETE FROM queue_item WHERE {where}", chunk).rowcount  # noqa: S608
+                connection.execute(f"DELETE FROM request WHERE {where}", chunk)  # noqa: S608
+            anonymized = connection.execute(
+                "UPDATE queue_item SET personal_json = NULL, personal_cleared_at = ?"
+                " WHERE queue = ? AND personal_json IS NOT NULL AND status IN (?, ?)"
+                " AND finished_at IS NOT NULL AND finished_at < ?",
+                (to_iso(now), self.queue_name, COMPLETED, EXCEPTION, anonymize_before),
+            ).rowcount
+        return RetentionResult(anonymized_items=anonymized, deleted_requests=len(expired),
+                               deleted_items=deleted_items, deleted_request_ids=tuple(expired))
+
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
@@ -492,6 +589,46 @@ def _check_change(status: str | None, add_attempt: bool, reset_attempts: bool) -
         raise ConfigurationError("Un cambio no puede sumar un intento y reiniciar los intentos a la vez")
 
 
+def _check_personal(personal: object) -> None:
+    """``personal`` con los topes del contrato, o ``ValueError``: un error del proceso debe saltar al cargar, no
+    después, cuando el Control Room lo descartaría. El mensaje nunca lleva un valor."""
+    if personal is None:
+        return
+    if not isinstance(personal, Mapping):
+        raise ValueError("personal debe ser un diccionario de textos (nombre → valor)")
+    if len(personal) > PERSONAL_MAX_PAIRS:
+        raise ValueError(f"personal tiene {len(personal)} pares: el contrato acepta hasta {PERSONAL_MAX_PAIRS}")
+    for name, value in personal.items():
+        if not isinstance(name, str) or not 0 < len(name) <= PERSONAL_NAME_MAX:
+            raise ValueError(f"personal: cada nombre debe ser un texto de 1 a {PERSONAL_NAME_MAX} caracteres")
+        if not isinstance(value, str) or len(value) > PERSONAL_VALUE_MAX:
+            raise ValueError(f"personal: el valor de «{name}» debe ser un texto de hasta {PERSONAL_VALUE_MAX} "
+                             "caracteres")
+
+
+def _db_identity(connection: sqlite3.Connection) -> str | None:
+    """Identidad de la base: la guardada en ``queue_meta`` o, si no hay, el SHA-256 de la primera fila de la
+    bitácora (``None`` si todavía no tiene). Sirve también con una base de la versión 2, que no tiene
+    ``queue_meta`` (el lector la abre sin migrarla)."""
+    if has_table(connection, "queue_meta"):
+        row = connection.execute("SELECT value FROM queue_meta WHERE key = ?", (DB_ID_KEY,)).fetchone()
+        if row is not None:
+            return str(row[0])
+    row = connection.execute("SELECT hist_id, item_uid, at FROM item_history ORDER BY hist_id LIMIT 1").fetchone()
+    if row is None:
+        return None
+    first = f"{row[0]}\n{row[1]}\n{row[2]}"
+    return hashlib.sha256(first.encode("utf-8")).hexdigest()
+
+
+def _keep_db_id(connection: sqlite3.Connection) -> None:
+    """Guarda la identidad actual de la base en ``queue_meta`` (si ya estaba, no cambia): se llama antes de borrar
+    filas de la bitácora, para que ``queue_db_id`` siga igual aunque se borre la primera."""
+    identity = _db_identity(connection)
+    if identity is not None:
+        connection.execute("INSERT OR IGNORE INTO queue_meta (key, value) VALUES (?, ?)", (DB_ID_KEY, identity))
+
+
 def _request(row: sqlite3.Row) -> RequestRecord:
     return RequestRecord(
         request_id=row["request_id"],
@@ -509,6 +646,8 @@ def _request(row: sqlite3.Row) -> RequestRecord:
 
 
 def _item(row: sqlite3.Row) -> ItemRecord:
+    columns = row.keys()  # una base de la versión 2 (la lee el agente antes de que el robot la migre) no los tiene
+    personal = row["personal_json"] if "personal_json" in columns else None
     return ItemRecord(
         item_id=row["item_id"],
         item_uid=row["item_uid"],
@@ -525,4 +664,6 @@ def _item(row: sqlite3.Row) -> ItemRecord:
         created_at=row["created_at"],
         finished_at=row["finished_at"],
         progress=json.loads(row["progress_json"] or "{}"),
+        personal=json.loads(personal) if personal else None,
+        personal_cleared_at=row["personal_cleared_at"] if "personal_cleared_at" in columns else None,
     )

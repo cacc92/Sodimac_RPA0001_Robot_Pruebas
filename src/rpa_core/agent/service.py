@@ -2,9 +2,10 @@
 
 Cada ``interval_s`` hace un ciclo (contrato ``docs/contrato-agente.md`` del Control Room):
 
-1. ``POST /heartbeat`` con el estado del robot; la respuesta trae las marcas de agua del Control Room.
-   El latido dice hasta qué ``hist_id`` llega la base de la cola y cuál es: si la base se creó de nuevo
-   o se restauró, el Control Room vacía su copia y responde la marca en 0 (se envía todo otra vez).
+1. ``POST /heartbeat`` con el estado del robot; la respuesta trae las marcas de agua del Control Room y los
+   plazos de los datos personales. El latido dice hasta qué ``hist_id`` llega la base de la cola y cuál es: si
+   la base se creó de nuevo o se restauró, el Control Room vacía su copia y responde la marca en 0 (se envía
+   todo otra vez). Si pasó una hora desde la última vez, el agente aplica los plazos en la cola (abajo).
 2. ``POST /queue`` con la bitácora nueva desde ``queue_hist_id``, en lotes de ``batch`` filas, con la
    fila completa de cada ítem tocado, las solicitudes nuevas o cambiadas y, una vez por ciclo, la lista
    completa de solicitudes (para que el Control Room borre las que ya no existen).
@@ -16,8 +17,15 @@ Cada ``interval_s`` hace un ciclo (contrato ``docs/contrato-agente.md`` del Cont
 Las marcas de agua las guarda el Control Room, no el agente: un agente reinstalado o un Control Room
 restaurado se ponen al día solos. Para sincronizar, el agente solo lee la cola y el registro de
 ejecuciones; los únicos cambios que hace son los comandos que pide una persona desde el Control Room
-(``rpa_core.agent.commands``, con la regla 6 del robot). Ante fallas, espera según la tabla del contrato
-(``run_forever``).
+(``rpa_core.agent.commands``, con la regla 6 del robot) y los plazos de los datos personales. Ante fallas,
+espera según la tabla del contrato (``run_forever``).
+
+Datos personales (contrato, «Datos personales»): con un ``ControlState`` (``control`` o el del ``executor``), el
+agente guarda en ``control.db`` los últimos plazos válidos del latido (``personal_data``; si nunca llegaron, 90 y
+365 días) y, como máximo una vez por hora, los aplica con ``WorkQueue.apply_personal_data_retention``: anonimiza
+los ítems terminados hace más de X días y borra las solicitudes terminadas hace más de Y. Después llama al gancho
+del proceso (``on_personal_data_retention``) para que limpie lo suyo. Una falla se anota en el log (solo
+cantidades, nunca datos) y el ciclo sigue. Sin ``ControlState``, el agente no aplica plazos y nunca escribe.
 """
 
 from __future__ import annotations
@@ -30,6 +38,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 from rpa_core.agent.client import (
@@ -45,8 +54,9 @@ from rpa_core.agent.commands import CommandExecutor
 from rpa_core.agent.payloads import ManualReview, digest, hide_user_dirs, history_payload, item_payload, request_payload
 from rpa_core.logs import mask
 from rpa_core.queue.reader import QueueNotFoundError, QueueReader
-from rpa_core.runs import RunReader
-from rpa_core.timeutil import Clock, SystemClock, to_iso
+from rpa_core.queue.work_queue import RetentionResult, WorkQueue
+from rpa_core.runs import ControlState, RunReader
+from rpa_core.timeutil import Clock, SystemClock, from_iso, to_iso
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +68,17 @@ MAX_CONFLICTS = 3
 """Conflictos de marca de agua seguidos en un ciclo antes de rendirse hasta el próximo."""
 COMMANDS_RETRY_S = 1800
 """Si el Control Room no atiende ``GET /commands`` (es anterior a la fase 2), se vuelve a probar a los 30 min."""
+ANONYMIZE_AFTER_DAYS, DELETE_AFTER_DAYS = 90, 365
+"""Plazos de los datos personales mientras el Control Room no entregue otros (contrato, «Datos personales»)."""
+MAX_DAYS = 36_500
+"""Un plazo de más de 100 años no tiene sentido (y desbordaría las fechas): se ignora."""
+RETENTION_EVERY = timedelta(hours=1)
+"""Los plazos se aplican en la cola como máximo una vez por hora (contrato, «Ciclo del agente»)."""
+
+PersonalDataHook = Callable[[datetime, datetime, list[str]], None]
+"""Gancho del proceso, para limpiar lo suyo (por ejemplo, copias de archivos) después de aplicar los plazos en la
+cola: recibe el instante antes del cual se anonimiza, el instante antes del cual se borra y las solicitudes que
+se borraron (``request_id``)."""
 
 
 @dataclass(frozen=True)
@@ -88,6 +109,8 @@ class CycleResult:
     runs_sent: int = 0
     queue_hist_id: int = 0
     runs_updated_at: str = ""
+    retention: RetentionResult | None = None
+    """Lo que hicieron los plazos de los datos personales en la cola (``None`` si en este ciclo no se aplicaron)."""
 
     def summary(self) -> str:
         if not self.queue_ok:
@@ -102,6 +125,20 @@ def backoff_delay(failures: int, interval_s: float) -> float:
     if failures <= 0:
         return interval_s
     return min(interval_s * (2 ** (failures - 1)), MAX_BACKOFF_S)
+
+
+def personal_data_deadlines(value: Any) -> tuple[int, int] | None:
+    """Los plazos de ``personal_data`` del latido (días para anonimizar, días para borrar), o ``None`` si faltan o no
+    cumplen: enteros, anonimizar desde 1 día y borrar después de anonimizar, hasta ``MAX_DAYS``."""
+    if not isinstance(value, Mapping):
+        return None
+    anonymize, delete = value.get("anonymize_after_days"), value.get("delete_after_days")
+    for days in (anonymize, delete):
+        if not isinstance(days, int) or isinstance(days, bool):
+            return None
+    if not 1 <= anonymize < delete <= MAX_DAYS:
+        return None
+    return anonymize, delete
 
 
 class Agent:
@@ -124,6 +161,8 @@ class Agent:
         version: str = AGENT_VERSION,
         executor: CommandExecutor | None = None,
         monotonic: Callable[[], float] | None = None,
+        control: ControlState | None = None,
+        on_personal_data_retention: PersonalDataHook | None = None,
     ) -> None:
         if batch < 1:
             raise ValueError("El lote debe ser de al menos 1 fila")
@@ -149,6 +188,15 @@ class Agent:
         self._monotonic = monotonic or time.monotonic
         self._commands_retry_at = 0.0
         """Hasta cuándo no se piden comandos (el Control Room respondió que no los atiende)."""
+        self.control = control if control is not None else (executor.control if executor is not None else None)
+        """Dónde se guardan los plazos de los datos personales (``control.db``). Sin él, el agente no los aplica."""
+        self.on_personal_data_retention = on_personal_data_retention
+        self._deadlines: tuple[int, int] | None = None
+        """Los últimos plazos válidos del Control Room (``None``: nunca llegaron)."""
+        self._deadlines_loaded = False
+        self._retention_at: datetime | None = None
+        """La última vez que se aplicaron (o se intentaron aplicar) los plazos en la cola."""
+        self._bad_deadlines_logged = False
 
     # --- ciclo ---------------------------------------------------------------------------------------
 
@@ -161,6 +209,7 @@ class Agent:
         runs_mark = str(ack.get("runs_updated_at") or "")
         result.queue_hist_id, result.runs_updated_at = queue_mark, runs_mark
         result.queue_ok = queue_ok
+        result.retention = self._personal_data(ack.get("personal_data"), queue_ok)
         if queue_ok:
             self._sync_queue(queue_mark, result)
         self._sync_runs(runs_mark, result)
@@ -304,6 +353,69 @@ class Agent:
             "sent_at": to_iso(self._clock.now()),
         }
 
+    # --- datos personales -----------------------------------------------------------------------------
+
+    def _personal_data(self, offered: Any, queue_ok: bool) -> RetentionResult | None:
+        """Guarda los plazos del latido y, si pasó una hora desde la última vez, los aplica en la cola y llama al
+        gancho del proceso. Devuelve lo que se hizo en la cola (``None`` si no tocaba o falló). Nunca levanta."""
+        control = self.control
+        if control is None:
+            return None
+        anonymize_days, delete_days = self._current_deadlines(control, offered)
+        now = self._clock.now()
+        last = self._retention_at
+        if not queue_ok or (last is not None and last <= now < last + RETENTION_EVERY):
+            return None  # sin la base de la cola no hay nada que aplicar (y no se crea)
+        self._retention_at = now  # aunque falle: se reintenta en una hora, no en cada ciclo
+        try:
+            queue = WorkQueue(self.queue.db_path, self.queue.queue_name, clock=self._clock)
+            done = queue.apply_personal_data_retention(now, anonymize_days, delete_days)
+        except Exception:
+            log.exception("No se pudieron aplicar los plazos de los datos personales en la cola; se reintenta en "
+                          "una hora")
+            return None
+        log.log(logging.INFO if done.anonymized_items or done.deleted_requests else logging.DEBUG,
+                "Plazos de los datos personales aplicados (anonimizar a los %s días, borrar a los %s): %s ítem(s) "
+                "anonimizado(s), %s solicitud(es) borrada(s) con %s ítem(s)", anonymize_days, delete_days,
+                done.anonymized_items, done.deleted_requests, done.deleted_items)
+        if self.on_personal_data_retention is not None:
+            try:
+                self.on_personal_data_retention(now - timedelta(days=anonymize_days),
+                                                now - timedelta(days=delete_days), list(done.deleted_request_ids))
+            except Exception:
+                log.exception("El proceso no pudo limpiar sus datos personales vencidos; se reintenta en una hora")
+        try:
+            control.mark_personal_data_applied(now)
+        except Exception as error:  # solo se pierde la marca: al reiniciar se aplican de nuevo, sin cambiar nada
+            log.warning("No se pudo anotar cuándo se aplicaron los plazos de los datos personales: %s", error)
+        return done
+
+    def _current_deadlines(self, control: ControlState, offered: Any) -> tuple[int, int]:
+        """Los plazos vigentes: los del latido si son válidos (se guardan si cambiaron); si no, los últimos guardados
+        o, si nunca llegaron (un Control Room anterior), 90 y 365 días."""
+        received = personal_data_deadlines(offered)
+        if received is None and offered is not None and not self._bad_deadlines_logged:
+            log.warning("El Control Room entregó plazos de datos personales inválidos (%s): se usan los últimos "
+                        "válidos", str(offered)[:200])
+        self._bad_deadlines_logged = received is None and offered is not None
+        try:
+            if not self._deadlines_loaded:
+                saved = control.personal_data()
+                self._deadlines = personal_data_deadlines({"anonymize_after_days": saved.anonymize_after_days,
+                                                           "delete_after_days": saved.delete_after_days})
+                applied = _instant(saved.applied_at)
+                if applied is not None and (self._retention_at is None or applied > self._retention_at):
+                    self._retention_at = applied
+                self._deadlines_loaded = True
+            if received is not None and received != self._deadlines:
+                control.save_personal_data(*received)
+                self._deadlines = received
+                log.info("Plazos de los datos personales: anonimizar a los %s días de terminado un ítem y borrar sus "
+                         "solicitudes a los %s días", *received)
+        except Exception as error:  # control.db ocupada o dañada: se usan los plazos que se tengan
+            log.warning("No se pudieron leer o guardar los plazos de los datos personales en control.db: %s", error)
+        return received or self._deadlines or (ANONYMIZE_AFTER_DAYS, DELETE_AFTER_DAYS)
+
     # --- cola ----------------------------------------------------------------------------------------
 
     def _sync_queue(self, server_mark: int, result: CycleResult) -> None:
@@ -398,3 +510,10 @@ def _int(value: Any) -> int:
         return int(value)
     except (TypeError, ValueError):
         return 0
+
+
+def _instant(text: str | None) -> datetime | None:
+    try:
+        return from_iso(text) if text else None
+    except ValueError:
+        return None

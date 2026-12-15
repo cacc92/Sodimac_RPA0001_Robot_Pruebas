@@ -7,12 +7,12 @@
 - Si la base todavía no existe, no la crea: levanta ``QueueNotFoundError``.
 - Dice hasta qué ``hist_id`` llega la base y cuál es (``last_hist_id``, ``db_id``): con eso el Control Room
   nota que la base se creó de nuevo y vuelve a pedir la cola completa.
-- Conoce las tablas de ``work_queue``: si cambian, este módulo cambia con ellas.
+- Conoce las tablas de ``work_queue``: si cambian, este módulo cambia con ellas. Lee también una base de la
+  versión 2 (sin datos personales ni ``queue_meta``): el agente puede partir antes de que el robot la migre.
 """
 
 from __future__ import annotations
 
-import hashlib
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
@@ -21,10 +21,7 @@ from typing import Any
 
 from rpa_core.dbutil import has_table, open_read_only
 from rpa_core.errors import EnvironmentNotReadyError
-from rpa_core.queue.work_queue import ItemRecord, RequestRecord, _item, _request
-
-_MAX_PARAMS = 500
-"""Ítems por consulta ``IN (...)`` (SQLite acepta hasta 999 parámetros en versiones antiguas)."""
+from rpa_core.queue.work_queue import _MAX_PARAMS, ItemRecord, RequestRecord, _db_identity, _item, _request
 
 
 class QueueNotFoundError(EnvironmentNotReadyError):
@@ -83,21 +80,17 @@ class QueueSnapshot:
         return max(top, int(latest or 0))
 
     def db_id(self) -> str | None:
-        """Identidad de la base: el SHA-256 de la primera fila de su bitácora (``None`` si todavía no hay).
+        """Identidad de la base: la guardada en ``queue_meta`` o, si no hay, el SHA-256 de la primera fila de su
+        bitácora (``None`` si todavía no hay bitácora).
 
-        La bitácora solo crece, así que la identidad no cambia mientras sea la misma base, aunque se copie a
-        otra máquina. Una base creada de nuevo tiene otra: cada ``item_uid`` lleva el ``request_id`` al azar de
-        su solicitud (contrato, ``queue_db_id``).
+        No cambia mientras sea la misma base, aunque se copie a otra máquina: la bitácora solo crece y, antes de
+        borrar sus filas con una solicitud vencida (plazos de los datos personales), ``WorkQueue`` guarda la
+        identidad en ``queue_meta``. Una base creada de nuevo tiene otra: cada ``item_uid`` lleva el ``request_id``
+        al azar de su solicitud (contrato, ``queue_db_id``).
         """
         if not self._ready:
             return None
-        row = self._connection.execute(
-            "SELECT hist_id, item_uid, at FROM item_history ORDER BY hist_id LIMIT 1"
-        ).fetchone()
-        if row is None:
-            return None
-        first = f"{row['hist_id']}\n{row['item_uid']}\n{row['at']}"
-        return hashlib.sha256(first.encode("utf-8")).hexdigest()
+        return _db_identity(self._connection)
 
     def requests(self) -> list[RequestRecord]:
         """Todas las solicitudes de la cola, de la más antigua a la más reciente."""
