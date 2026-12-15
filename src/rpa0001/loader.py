@@ -2,6 +2,9 @@
 
 No lee archivos ni correos: los datos se generan aquí, al azar, y nunca son datos de personas. Cada carga es
 una solicitud nueva con su referencia ``R-AAAAMMDD-NNNN``, como en RPA00166.
+
+Para probar los datos personales en el Control Room (contrato, «Datos personales»), cada ítem lleva en
+``personal`` un teléfono **ficticio** que sale de su fila (``+56 9 0000 0001``, ``+56 9 0000 0002``…).
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ QUEUE_NAME = "RPA0001 - Cola de pruebas"
 SOURCE = "simulada"
 TAG_PENDING = "Por procesar"
 LOADER = "CARGA"
+PHONE = "Teléfono"
+"""Nombre del dato personal ficticio de cada ítem (``personal``)."""
 
 PRODUCTS = (
     "Taladro percutor 650 W",
@@ -42,14 +47,21 @@ PRODUCTS = (
 )
 
 
+def fake_phone(row: int) -> str:
+    """Un teléfono a todas luces ficticio (``+56 9 0000 …``, con la fila): nunca el de una persona."""
+    return f"+56 9 0000 {row:04d}"
+
+
 def fake_items(count: int, rng: random.Random) -> list[NewItem]:
-    """``count`` ítems inventados, numerados desde 1. La Key es un código de producto al azar."""
+    """``count`` ítems inventados, numerados desde 1. La Key es un código de producto al azar y el teléfono
+    ficticio de ``personal`` sale de la fila."""
     items = []
     for row in range(1, count + 1):
         code = f"P-{rng.randint(10_000, 99_999)}"
         payload = {"codigo": code, "producto": rng.choice(PRODUCTS), "cantidad": rng.randint(1, 24),
                    "precio": rng.randrange(990, 200_000, 10)}
-        items.append(NewItem(row_number=row, key=code, payload=payload, tag=TAG_PENDING))
+        items.append(NewItem(row_number=row, key=code, payload=payload, tag=TAG_PENDING,
+                             personal={PHONE: fake_phone(row)}))
     return items
 
 

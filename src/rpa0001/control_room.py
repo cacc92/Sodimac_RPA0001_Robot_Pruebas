@@ -9,6 +9,10 @@ RPA00166 (contrato ``docs/contrato-agente.md`` del repo del Control Room, «Coma
 - ``close_item`` / ``close_request``: Pendiente o Procesando → No Completado con EX-M01.
 
 Los manejadores corren con el candado del trabajo tomado y la cola ya respaldada (``CommandExecutor``).
+
+Los plazos de los datos personales (el teléfono ficticio de cada ítem) los aplica el agente con el ``ControlState``
+del ejecutor. Fuera de la cola, este robot solo los tiene en los respaldos de los comandos (los de más de 30 días
+los borra el ejecutor al aplicar el próximo comando): no le pasa un gancho de limpieza.
 """
 
 from __future__ import annotations

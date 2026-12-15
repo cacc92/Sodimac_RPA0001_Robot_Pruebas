@@ -14,6 +14,7 @@ from rpa_core.agent import NO_CHANGE, OK, REJECTED, Command
 from rpa_core.errors import ConfigurationError
 from rpa_core.queue import COMPLETED, EXCEPTION, PENDING
 from rpa_core.secrets import MemoryCredentialStore
+from tests.fake_control_room import TOKEN, FakeControlRoom
 from tests.rpa0001_support import ScriptedSimulator, loaded_queue, write_config
 
 
@@ -82,3 +83,19 @@ def test_los_textos_del_robot_cumplen_los_largos_del_contrato():
     assert set(texts["retry"]) == {"EX-S01", "EX-S02"}  # las revisiones manuales de la simulación
     assert all(0 < len(entry["confirm"]) <= 200 and len(entry["note"]) <= 500 for entry in texts["retry"].values())
     assert texts["request_meta"] == {"items": "Ítems cargados"}
+
+
+def test_el_agente_envia_el_telefono_ficticio_y_aplica_los_plazos(tmp_path: Path):
+    """De punta a punta contra el Control Room falso: el teléfono viaja en ``personal`` y el agente, con el
+    ``control.db`` del ejecutor, aplica los plazos que trae el latido."""
+    with FakeControlRoom() as room:
+        settings = load("dev", write_config(tmp_path, f'[control_room]\nurl = "{room.url}"\n'))
+        _queue, request_id = loaded_queue(settings.queue_db, 2)
+        agent = control_room.build_agent(settings, TOKEN)
+
+        result = agent.cycle()
+
+    assert agent.control is not None and result.retention is not None
+    assert [room.items[f"{request_id}:{row}"]["personal"] for row in (1, 2)] == [
+        {"Teléfono": "+56 9 0000 0001"}, {"Teléfono": "+56 9 0000 0002"}]
+    assert agent.control.personal_data().anonymize_after_days == 90
