@@ -56,6 +56,9 @@ log = logging.getLogger(__name__)
 
 ORIGIN_ENV = "RPA_ORIGEN"
 """Origen de la ejecución si no se indica ``--origen``: programado, manual o control_room:<usuario>."""
+TASKS_ENV = "RPA_TAREAS"
+"""Las tareas que eligió el Control Room («Ejecutar ahora» o el calendario), separadas por comas. Sin ella, lo de
+siempre."""
 _ORIGIN_MAX = 80
 CANCELLED = "Ejecución cancelada (Ctrl+C)"
 REVIEW_TOTAL = "En revisión manual"
@@ -205,8 +208,22 @@ class RunLog:
             log.warning("No se pudo registrar el fin de la ejecución para el Control Room: %s", error)
 
 
+def requested_tasks() -> tuple[str, ...] | None:
+    """Las tareas de ``RPA_TAREAS``, en el orden del catálogo, o ``None`` si no viene. Si no conoce una, ``ValueError``
+    con el mensaje para la consola (el Control Room lo muestra en el resultado de la orden)."""
+    raw = os.environ.get(TASKS_ENV, "").strip()
+    if not raw:
+        return None
+    wanted = [part.strip() for part in raw.split(",") if part.strip()]
+    unknown = [task for task in wanted if task not in control_room.TASKS]
+    if unknown:
+        raise ValueError(f"La tarea «{unknown[0][:40]}» no existe en este robot: las tareas son "
+                         f"{', '.join(control_room.TASKS)}. No se trabajó.")
+    return tuple(task for task in control_room.TASKS if task in wanted)
+
+
 def run_summary(queue: WorkQueue, summary: WorkSummary, files: list[dict[str, Any]], simulation: SimulationSettings,
-                error: str | None = None) -> dict[str, Any]:
+                error: str | None = None, tasks: tuple[str, ...] | None = None) -> dict[str, Any]:
     """El resumen que muestra el Control Room: lo trabajado, cómo quedaron los ítems tomados y sus detalles."""
     totals: dict[str, int] = {}
     for uid in summary.touched:
@@ -220,6 +237,8 @@ def run_summary(queue: WorkQueue, summary: WorkSummary, files: list[dict[str, An
                {"label": "Reintentos por fallas técnicas", "value": str(summary.reintentos)}]
     if summary.resumed:
         details.append({"label": "Ítems retomados de una ejecución cortada", "value": str(summary.resumed)})
+    if tasks is not None:
+        details.insert(0, {"label": "Tareas", "value": ", ".join(control_room.TASKS[task] for task in tasks)})
     return {"files": files, "processed": summary.processed(), "totals": totals, "retries": summary.reintentos,
             "stopped_by_pause": summary.stopped_by_pause, "error": error, "details": details}
 
@@ -267,13 +286,22 @@ def cmd_procesar(args: argparse.Namespace) -> int:
 
 def cmd_ejecutar(args: argparse.Namespace) -> int:
     settings = _settings(args)
+    try:
+        tasks = requested_tasks()
+    except ValueError as error:
+        print(error)
+        return EXIT_ERROR
     load_count = None if args.sin_cargar or not settings.simulacion.cargar_al_ejecutar else (
         args.items or settings.simulacion.items_por_carga)
-    return _work(args, command="ejecutar", load=load_count, settings=settings)
+    if tasks is not None:  # lo que eligió el Control Room manda sobre la configuración
+        load_count = (args.items or settings.simulacion.items_por_carga) if control_room.TASK_LOAD in tasks else None
+    return _work(args, command="ejecutar", load=load_count, settings=settings, tasks=tasks)
 
 
-def _work(args: argparse.Namespace, *, command: str, load: int | None, settings: Settings | None = None) -> int:
-    """Carga una solicitud ficticia (si ``load``) y trabaja los Pendiente, con su registro para el Control Room."""
+def _work(args: argparse.Namespace, *, command: str, load: int | None, settings: Settings | None = None,
+          tasks: tuple[str, ...] | None = None) -> int:
+    """Carga una solicitud ficticia (si ``load``) y trabaja los Pendiente (salvo que las tareas del Control Room no lo
+    pidan), con su registro para el Control Room."""
     settings = settings or _settings(args)
     setup_logging(command, log_dir=settings.paths.logs_dir, console=args.verbose)
     simulation = _simulation(settings, args)
@@ -294,20 +322,23 @@ def _work(args: argparse.Namespace, *, command: str, load: int | None, settings:
                 files.append({"name": request.source_name, "result": "Cargada", "request_ref": request.request_ref,
                               "rows": load, "pending": load, "rejected": 0})
                 print(f"Solicitud {request.request_ref} cargada con {load} ítems ficticios.")
-            run.step(STEP_WORK, done=0, total=len(workable(queue)))
-            process_items(queue, simulator, pause=lambda: _pause_state(settings),
-                          progress=lambda done, total: run.step(STEP_WORK, done=done, total=total),
-                          on_item=_print_item, limit=args.limite, summary=summary)
+            if tasks is None or control_room.TASK_WORK in tasks:
+                run.step(STEP_WORK, done=0, total=len(workable(queue)))
+                process_items(queue, simulator, pause=lambda: _pause_state(settings),
+                              progress=lambda done, total: run.step(STEP_WORK, done=done, total=total),
+                              on_item=_print_item, limit=args.limite, summary=summary)
+            else:
+                print("No se trabajan los ítems: el Control Room pidió solo cargar.")
         except KeyboardInterrupt:
-            run.finish(EXIT_INTERRUPTED, run_summary(queue, summary, files, simulation, error=CANCELLED))
+            run.finish(EXIT_INTERRUPTED, run_summary(queue, summary, files, simulation, error=CANCELLED, tasks=tasks))
             raise
         except Exception as error:
             code = exit_code_for(error) if isinstance(error, RpaError) else EXIT_UNEXPECTED
             run.finish(code, run_summary(queue, summary, files, simulation,
-                                         error=mask(f"{type(error).__name__}: {error}")))
+                                         error=mask(f"{type(error).__name__}: {error}"), tasks=tasks))
             raise
         code = work_exit_code(summary)
-        run.finish(code, run_summary(queue, summary, files, simulation))
+        run.finish(code, run_summary(queue, summary, files, simulation, tasks=tasks))
     _print_summary(summary, code)
     return code
 

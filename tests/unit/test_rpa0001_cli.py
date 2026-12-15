@@ -41,6 +41,29 @@ def test_cargar_y_ejecutar_dejan_la_cola_completa_y_el_registro(tmp_path: Path, 
     assert "2 Completado" in capsys.readouterr().out
 
 
+def test_las_tareas_del_control_room_eligen_cargar_trabajar_o_las_dos(tmp_path: Path, capsys, monkeypatch):
+    config = write_config(tmp_path)
+    monkeypatch.setenv("RPA_TAREAS", "cargar")
+    assert run(config, "ejecutar", "--items", "2", "--sin-cargar") == 0  # la tarea manda sobre --sin-cargar
+    assert "pidió solo cargar" in capsys.readouterr().out
+    monkeypatch.setenv("RPA_TAREAS", "trabajar")
+    assert run(config, "ejecutar", "--items", "4") == 0  # solo trabaja: no carga los 4
+    monkeypatch.setenv("RPA_TAREAS", "trabajar,cargar")
+    assert run(config, "ejecutar", "--items", "1") == 0
+    by_tasks = {record["summary"]["details"][0]["value"]: record["summary"] for record in runs_of(config)}
+    load, work = "Cargar una solicitud ficticia", "Trabajar los ítems pendientes"
+    assert {"label": "Tareas", "value": load} in by_tasks[load]["details"]
+    assert (by_tasks[load]["files"][0]["rows"], by_tasks[load]["processed"]["total"]) == (2, 0)
+    assert (by_tasks[work]["files"], by_tasks[work]["processed"]["total"]) == ([], 2)
+    both = by_tasks[f"{load}, {work}"]  # en el orden del catálogo, aunque llegaron al revés
+    assert (both["files"][0]["rows"], both["processed"]["total"]) == (1, 1)
+
+    monkeypatch.setenv("RPA_TAREAS", "cargar,borrar_todo")
+    assert run(config, "ejecutar") == 1
+    assert "La tarea «borrar_todo» no existe en este robot" in capsys.readouterr().out
+    assert len(runs_of(config)) == 3  # no trabajó ni registró otra ejecución
+
+
 def test_las_fallas_cambian_el_codigo_de_salida_y_el_veredicto(tmp_path: Path):
     config = write_config(tmp_path)
     assert run(config, "ejecutar", "--negocio", "100") == 5

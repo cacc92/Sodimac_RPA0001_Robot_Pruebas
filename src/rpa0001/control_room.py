@@ -60,6 +60,11 @@ EVENT_CLOSED = "CERRADO_CONTROL_ROOM"
 OPEN = (PENDING, WORKING)
 
 
+TASK_LOAD, TASK_WORK = "cargar", "trabajar"
+TASKS = {TASK_LOAD: "Cargar una solicitud ficticia", TASK_WORK: "Trabajar los ítems pendientes"}
+"""Las tareas que elige el Control Room en «Ejecutar ahora» y en el calendario (llegan en ``RPA_TAREAS``). Las dos
+juntas son lo de siempre."""
+
 TEXTS: dict[str, Any] = {
     "steps": {"carga": "Cargando la cola ficticia", "trabajo": "Trabajando en los ítems ficticios"},
     "review": "Es un ítem ficticio: reinténtelo para que el robot lo vuelva a tomar, o ciérrelo.",
@@ -74,6 +79,7 @@ TEXTS: dict[str, Any] = {
     "stop": ["Es un robot de pruebas: el ítem que estaba trabajando vuelve a Pendiente al partir la próxima"
              " ejecución."],
     "request_meta": {"items": "Ítems cargados"},
+    "tasks": TASKS,
 }
 """Lo que solo sabe este robot y el Control Room muestra tal cual (contrato, «Textos del robot»). Respeta los largos
 del contrato: si no, el Control Room ignora todos los textos."""
