@@ -275,3 +275,17 @@ def test_un_cambio_pesado_se_parte_por_tamano(outbox: Outbox, room: FakeCentralR
     changed = queue.update_items(uids, event="DATOS", full_data=lambda uid: {"texto": "x" * 1000, "uid": uid})
     assert len(changed) == 4 and len(room.calls_to("queue/items/change")) >= 2
     assert room.c_items[uids[3]]["full_data"]["uid"] == uids[3]
+
+
+def test_tomar_entre_los_items_que_elige_el_proceso(outbox: Outbox, room: FakeCentralRoom):
+    runs = CentralRuns(outbox, host="SRV-A")
+    queue = queue_of(outbox, runs.start("ejecutar", "manual"))
+    request = queue.add_request(source="archivo", source_name="i.xlsx", content_sha256="h9", items=items(3))
+    third = f"{request.request_id}:3"
+    room.c_items[third]["manual_review"] = "EX-S09: revisar en el SPF"
+    assert queue.take_next(item_uids=[third]) is None  # espera revisión: solo si se pide esa fila
+    taken = queue.take_next(item_uids=[third], skip_manual_review=False)
+    assert taken.item_uid == third and taken.lease["run_id"] == queue.run_id
+    assert queue.take_next(item_uids=[third], skip_manual_review=False) is None  # ya está tomado
+    assert [item.key for item in queue.items(key="K2")] == ["K2"]
+    runs.finish(exit_code=0, exit_label="OK", verdict="OK", summary={})

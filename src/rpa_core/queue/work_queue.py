@@ -335,7 +335,8 @@ class WorkQueue:
         )
         return [_request(row) for row in rows]
 
-    def items(self, *, request_id: str | None = None, status: str | None = None) -> list[ItemRecord]:
+    def items(self, *, request_id: str | None = None, status: str | None = None,
+              key: str | None = None) -> list[ItemRecord]:
         sql = "SELECT * FROM queue_item WHERE queue = ?"
         params: list[Any] = [self.queue_name]
         if request_id is not None:
@@ -344,6 +345,9 @@ class WorkQueue:
         if status is not None:
             sql += " AND status = ?"
             params.append(status)
+        if key is not None:
+            sql += " AND item_key = ?"
+            params.append(key)
         return [_item(row) for row in self._query(sql + " ORDER BY item_id", tuple(params))]
 
     def item(self, item_uid: str) -> ItemRecord | None:
@@ -382,8 +386,12 @@ class WorkQueue:
         observation_code: str | None = None,
         observation_detail: str | None = None,
         clear_codes: bool = False,
+        durable: bool = True,
     ) -> ItemRecord:
         """Actualiza el ítem y anota el evento en su bitácora, todo en una sola transacción.
+
+        ``durable`` es de la cola del Control Room (``ControlRoomQueue``: ``False`` para una marca antes de un clic
+        irreversible); aquí cada cambio se escribe en el momento y no cambia nada.
 
         ``progress`` se combina con el avance que ya tenía (las claves con ``None`` se borran). Al
         pasar a Completado o No Completado se registra el término. Con ``expect_progress``, solo

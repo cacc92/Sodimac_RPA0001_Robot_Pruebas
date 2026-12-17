@@ -200,16 +200,21 @@ class ControlRoomQueue:
         answer = self._read(f"queue/items/{quote(item_uid, safe='')}")
         return self._item(answer["item"]) if answer.get("item") else None
 
-    def take_next(self, *, request_id: str | None = None, event: str | None = None, detail: str | None = None,
+    def take_next(self, *, request_id: str | None = None, item_uids: Sequence[str] | None = None,
+                  skip_manual_review: bool = True, event: str | None = None, detail: str | None = None,
                   actor: str | None = None) -> ItemRecord | None:
-        """Toma el siguiente Pendiente (de toda la cola o de la solicitud ``request_id``) con préstamo para la ejecución
-        en curso (``run_id``), o ``None`` si no queda. Con el robot en pausa, ``RobotPausedError``; si la ejecución ya
-        terminó para el Control Room, ``RunEndedError``."""
+        """Toma el siguiente Pendiente (de toda la cola, de la solicitud ``request_id`` o solo entre ``item_uids``, los
+        que eligió el proceso) con préstamo para la ejecución en curso (``run_id``), o ``None`` si no queda. Con
+        ``skip_manual_review=False`` también entrega los que esperan revisión manual (una fila que pidió una persona).
+        Con el robot en pausa, ``RobotPausedError``; si la ejecución ya terminó para el Control Room,
+        ``RunEndedError``."""
         if not self.run_id:
             raise ConfigurationError("Para tomar ítems hace falta una ejecución en curso")
-        answer = self._write("POST", "queue/items/take", {"run_id": self.run_id, "request_id": request_id,
-                                                          "event": event, "detail": detail,
-                                                          "actor": actor or self.actor}, durable=False)
+        body: dict[str, Any] = {"run_id": self.run_id, "request_id": request_id, "event": event, "detail": detail,
+                                "actor": actor or self.actor, "skip_manual_review": skip_manual_review}
+        if item_uids is not None:
+            body["item_uids"] = list(item_uids)
+        answer = self._write("POST", "queue/items/take", body, durable=False)
         return self._item(answer["item"]) if answer.get("item") else None
 
     def give_back(self, item_uid: str, *, detail: str | None = None, actor: str | None = None) -> ItemRecord:

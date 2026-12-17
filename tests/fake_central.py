@@ -242,7 +242,8 @@ class FakeCentralRoom(FakeControlRoom):
         candidates = [item for item in self.c_items.values() if item["status"] == PENDING
                       and not (body.get("skip_manual_review", True) and item["manual_review"])
                       and item["request_id"] not in loading
-                      and (not body.get("request_id") or item["request_id"] == body["request_id"])]
+                      and (not body.get("request_id") or item["request_id"] == body["request_id"])
+                      and (body.get("item_uids") is None or item["item_uid"] in body["item_uids"])]
         if not candidates:
             return 200, {"item": None}
         item = min(candidates, key=lambda row: (row["attempts"], row["item_id"]))
