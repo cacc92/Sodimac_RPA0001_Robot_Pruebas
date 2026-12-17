@@ -5,11 +5,12 @@
 
   - **EX-N01** (dato inválido): el ítem queda No Completado y no se reintenta.
   - **EX-S01** (falla técnica): el ítem vuelve a Pendiente y se reintenta en la misma ejecución, después de los
-    nuevos, hasta ``max_intentos``; si se agotan, queda en revisión manual.
+    nuevos, hasta ``max_intentos`` (los intentos del proceso, que declara al Control Room); si se agotan, queda No
+    Completado con EX-S01: una excepción solo es un error del proceso o una de negocio.
   - **EX-S02** (revisión manual): el robot no puede decidir y deja el ítem para una persona.
 
 - Un ítem en revisión manual queda Pendiente con ``progress["revision_manual"]``: el robot no lo vuelve a tomar
-  solo; se reintenta desde el Control Room (``control_room.retry_item``).
+  solo; una persona le cambia el estado desde el Control Room («Cambiar estado»).
 - Los ítems de la tarea «personales» traen en el ``payload`` cómo deben terminar (``resultado_previsto``): Completado
   o No Completado (EX-N01), sin fallas simuladas, los trabaje la ejecución que los trabaje.
 - Si quedaron ítems Procesando de una ejecución que se cortó, vuelven a Pendiente al partir (se llama con el
@@ -37,7 +38,7 @@ EX_DATA, EX_TECHNICAL, EX_REVIEW, EX_CONTROL_ROOM = "EX-N01", "EX-S01", "EX-S02"
 TAG_DONE, TAG_EXCEPTION, TAG_REVIEW = "Procesado", "Excepción", "Revisión manual"
 ROBOT = "ROBOT"
 
-OK, DATA, TECHNICAL, REVIEW = "ok", "negocio", "sistema", "revision"
+OK, DATA, TECHNICAL, REVIEW, EXHAUSTED = "ok", "negocio", "sistema", "revision", "agotado"
 """Lo que le pasa a un intento según la simulación."""
 PLANNED_EXCEPTION = "Excepción prevista por la prueba (la tarea «personales» deja en excepción las filas pares)"
 
@@ -74,6 +75,8 @@ class WorkSummary:
 
     ok: int = 0
     negocio: int = 0
+    sistema: int = 0
+    """No Completado con EX-S01: se agotaron sus intentos."""
     revision: int = 0
     reintentos: int = 0
     resumed: int = 0
@@ -83,11 +86,11 @@ class WorkSummary:
 
     @property
     def done(self) -> int:
-        return self.ok + self.negocio + self.revision
+        return self.ok + self.negocio + self.sistema + self.revision
 
     def processed(self) -> dict[str, int]:
         """Para el resumen de la ejecución del Control Room: la revisión manual cuenta como excepción técnica."""
-        return {"total": self.done, "ok": self.ok, "negocio": self.negocio, "sistema": self.revision}
+        return {"total": self.done, "ok": self.ok, "negocio": self.negocio, "sistema": self.sistema + self.revision}
 
 
 def manual_review_of(item: ItemRecord) -> str | None:
@@ -167,6 +170,8 @@ def process_items(
             summary.ok += 1
         elif finished == DATA:
             summary.negocio += 1
+        elif finished == EXHAUSTED:
+            summary.sistema += 1
         elif finished == REVIEW:
             summary.revision += 1
         else:
@@ -207,8 +212,10 @@ def _finish(queue: WorkQueue, item: ItemRecord, result: str, seconds: float, max
         return TECHNICAL
     if result == TECHNICAL:
         reason = f"{EX_TECHNICAL}: Se agotaron los {max_attempts} intentos por fallas técnicas simuladas"
-    else:
-        reason = f"{EX_REVIEW}: Revisión manual simulada: el robot no puede decidir solo"
+        queue.update_item(uid, event="INTENTOS_AGOTADOS", status=EXCEPTION, tag=TAG_EXCEPTION, actor=ROBOT,
+                          exception_code=EX_TECHNICAL, exception_detail=reason, detail=reason)
+        return EXHAUSTED
+    reason = f"{EX_REVIEW}: Revisión manual simulada: el robot no puede decidir solo"
     queue.update_item(uid, event="REVISION_MANUAL", status=PENDING, tag=TAG_REVIEW, actor=ROBOT,
                       progress={MANUAL_REVIEW: reason}, detail=reason)
     return REVIEW

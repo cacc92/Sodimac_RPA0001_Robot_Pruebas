@@ -10,7 +10,14 @@ from pathlib import Path
 import pytest
 
 from rpa0001 import control_room
-from rpa0001.control_room import close_item, close_request, manual_review, process_info, retry_item
+from rpa0001.control_room import (
+    close_item,
+    close_request,
+    manual_review,
+    process_info,
+    queue_handlers,
+    retry_item,
+)
 from rpa0001.loader import QUEUE_NAME, load_personal_request
 from rpa0001.settings import load
 from rpa0001.worker import DATA, EX_CONTROL_ROOM, MANUAL_REVIEW, REVIEW, TECHNICAL, process_items
@@ -41,13 +48,14 @@ def test_reintentar_solo_items_en_revision_manual(tmp_path: Path):
     assert retry_item(command("retry_item"), queue).status == REJECTED
     assert retry_item(command("retry_item", item_uid=data.item_uid), queue).detail.endswith(
         "tiene un dato inválido (EX-N01): no se reintenta")
-    for item in (review, exhausted):
-        outcome = retry_item(command("retry_item", item_uid=item.item_uid), queue)
-        assert outcome.status == OK and "quedó Pendiente" in outcome.detail
-        again = queue.item(item.item_uid)
-        assert again.status == PENDING and again.attempts == 0 and MANUAL_REVIEW not in again.progress
+    assert exhausted.status == EXCEPTION  # los intentos agotados son No Completado: se cambian con change_status
+    assert retry_item(command("retry_item", item_uid=exhausted.item_uid), queue).status == REJECTED
+    outcome = retry_item(command("retry_item", item_uid=review.item_uid), queue)
+    assert outcome.status == OK and "quedó Pendiente" in outcome.detail
+    again = queue.item(review.item_uid)
+    assert again.status == PENDING and again.attempts == 0 and MANUAL_REVIEW not in again.progress
     assert retry_item(command("retry_item", item_uid=review.item_uid), queue).status == REJECTED  # ya no está
-    assert process_items(queue, ScriptedSimulator()).ok == 2  # el robot las toma en la próxima ejecución
+    assert process_items(queue, ScriptedSimulator()).ok == 1  # el robot la toma en la próxima ejecución
 
 
 def test_cerrar_un_item_y_una_solicitud(tmp_path: Path):
@@ -122,3 +130,74 @@ def test_el_agente_envia_los_cuatro_datos_de_la_tarea_personales_solo_en_persona
     for item in sent:
         rest = json.dumps({key: value for key, value in item.items() if key != "personal"}, ensure_ascii=False)
         assert not any(value in rest for value in item["personal"].values())  # en ningún otro campo
+
+
+# --- Cambiar estado (change_status) -------------------------------------------------------------------------------
+
+def change(to: str, *uids: str) -> Command:
+    return Command(command_id="c2", kind="change_status", target={"items": list(uids), "to": to},
+                   requested_by="ana.perez", requested_at="2026-12-17T15:00:00Z", reason="Revisado en el sistema")
+
+
+def test_declara_los_tres_estados_y_sus_intentos():
+    info = process_info(5)
+    assert info.status_changes == ("Pendiente", "Completado con observaciones", "No Completado")
+    assert info.max_attempts == 5
+
+
+def test_cambia_el_estado_de_varios_items_con_las_reglas_generales(tmp_path: Path):
+    queue, request_id = loaded_queue(tmp_path / "rpa0001.db", 5)
+    review, data, exhausted, done, pending = queue.items(request_id=request_id)
+    queue.update_item(review.item_uid, event="X", progress={MANUAL_REVIEW: "EX-S02: revisión simulada"})
+    queue.update_item(data.item_uid, event="X", status=EXCEPTION, exception_code="EX-N01")
+    queue.update_item(exhausted.item_uid, event="X", status=EXCEPTION, exception_code="EX-S01", add_attempt=True)
+    queue.update_item(done.item_uid, event="X", status=COMPLETED)
+    handle = queue_handlers()["change_status"]
+
+    outcome = handle(change("Pendiente", review.item_uid, data.item_uid, exhausted.item_uid, done.item_uid,
+                            pending.item_uid, "R0:99"), queue)
+    assert outcome.status == OK
+    assert outcome.detail == ("3 ítems a Pendiente; 3 no: están Completado (1), ya estaban así (1),"
+                              " no están en la cola (1)")
+    for uid in (review.item_uid, data.item_uid, exhausted.item_uid):
+        item = queue.item(uid)
+        assert (item.status, item.exception_code, item.attempts) == (PENDING, None, 0)
+        assert MANUAL_REVIEW not in item.progress  # pasar a Pendiente quita la revisión manual
+    assert queue.history(review.item_uid)[-1]["actor"] == "CONTROL_ROOM:ana.perez"
+    assert queue.history(review.item_uid)[-1]["event"] == "CAMBIO_DE_ESTADO"
+
+    observed = handle(change("Completado con observaciones", data.item_uid), queue)
+    item = queue.item(data.item_uid)
+    assert observed.status == OK and (item.status, item.observation_code) == (COMPLETED, "OB-M01")
+    assert item.observation_detail == "OB-M01: Completado desde el Control Room: Revisado en el sistema"
+    assert handle(change("Completado con observaciones", data.item_uid), queue).status == NO_CHANGE
+    assert handle(change("Pendiente", done.item_uid), queue).status == REJECTED  # terminó bien: no cambia
+
+    closed = handle(change("No Completado", data.item_uid, exhausted.item_uid), queue)
+    assert closed.status == OK and closed.detail == "2 ítems a No Completado"
+    item = queue.item(data.item_uid)
+    assert (item.status, item.exception_code, item.observation_code) == (EXCEPTION, EX_CONTROL_ROOM, None)
+
+
+def test_un_cambio_de_estado_mal_formado_se_rechaza(tmp_path: Path):
+    queue, _ = loaded_queue(tmp_path / "rpa0001.db", 1)
+    handle = queue_handlers()["change_status"]
+    assert handle(change("Completado"), queue).status == REJECTED
+    assert handle(change("Pendiente"), queue).detail == "Faltan los ítems (target.items, de 1 a 1000)"
+
+
+def test_el_proceso_termina_lo_suyo_despues_y_un_error_suyo_no_deshace_el_cambio(tmp_path: Path):
+    from rpa_core.agent import status_change_handler
+
+    queue, request_id = loaded_queue(tmp_path / "rpa0001.db", 2)
+    first, second = queue.items(request_id=request_id)
+    seen: list[tuple[list[str], str]] = []
+    handle = status_change_handler(on_changed=lambda uids, to: seen.append((uids, to)))
+    assert handle(change("No Completado", first.item_uid), queue).status == OK
+    assert seen == [([first.item_uid], "No Completado")]
+
+    def broken(uids: list[str], to: str) -> None:
+        raise RuntimeError("sin disco")
+
+    assert status_change_handler(on_changed=broken)(change("No Completado", second.item_uid), queue).status == OK
+    assert queue.item(second.item_uid).status == EXCEPTION

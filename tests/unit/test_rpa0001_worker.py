@@ -64,12 +64,16 @@ def test_una_falla_tecnica_se_reintenta_despues_de_los_nuevos(tmp_path: Path):
     assert summary.reintentos == 1 and queue.items(request_id=request_id)[0].attempts == 2
 
 
-def test_al_agotar_los_intentos_queda_en_revision_manual(tmp_path: Path):
+def test_al_agotar_los_intentos_queda_no_completado_con_ex_s01(tmp_path: Path):
+    """Un error del proceso se reintenta hasta los intentos del proceso; después es una excepción de sistema."""
     queue, request_id = loaded_queue(tmp_path / "rpa0001.db", 1)
     summary = process_items(queue, ScriptedSimulator([TECHNICAL] * 3, max_attempts=3))
-    ((_row, status, _code, review),) = statuses(queue, request_id)
-    assert status == PENDING and review.startswith(f"{EX_TECHNICAL}: Se agotaron los 3 intentos")
-    assert (summary.revision, summary.reintentos) == (1, 2)
+    ((_row, status, code, review),) = statuses(queue, request_id)
+    assert (status, code, review) == (EXCEPTION, EX_TECHNICAL, None)
+    assert queue.items(request_id=request_id)[0].exception_detail.startswith(
+        f"{EX_TECHNICAL}: Se agotaron los 3 intentos")
+    assert (summary.sistema, summary.revision, summary.reintentos) == (1, 0, 2)
+    assert summary.processed() == {"total": 1, "ok": 0, "negocio": 0, "sistema": 1}
     assert workable(queue) == []  # el robot no la vuelve a tomar solo
 
 
