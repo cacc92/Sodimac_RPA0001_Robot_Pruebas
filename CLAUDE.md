@@ -20,6 +20,10 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 - Git: usar las skills `git-commit` y `git-workflow-and-versioning` de `.claude/skills/`. Commits convencionales en
   español, separados por tema, solo con la autoría del usuario: sin `Co-Authored-By` ni menciones a Claude o IA.
   Commit al cerrar una tarea que el usuario encargó; push solo cuando lo pida.
+- **Cada cambio se documenta** (regla del usuario, 17-12-2026): el README y este archivo en el mismo trabajo. Si cambia
+  el agente (`rpa_core/agent`: lo que manda o lo que hace), sube `AGENT_VERSION` (corrección → x.y.Z, función nueva →
+  x.Y.0), agrega su entrada al principio de «Agente de los robots» en `docs/versiones.md` del repo del Control Room (se
+  ve en su «Documentación» › «Versiones») y lleve el cambio a los robots que copian `rpa_core`.
 - Trabajos grandes o reglas nuevas: mostrar primero qué se va a construir y esperar la aprobación.
 
 ## Mapa
