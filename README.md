@@ -44,11 +44,19 @@ py -3.12 -m venv .venv
 
 Los valores por omisión están en `config\dev.toml`, sección `[simulacion]`.
 
-El robot declara dos tareas en el Control Room: **cargar** (una solicitud ficticia) y **trabajar** (los ítems
-pendientes). «Ejecutar ahora» y cada programación del calendario marcan una o las dos, y `ejecutar` las recibe en la
-variable `RPA_TAREAS` (por ejemplo, `RPA_TAREAS=cargar`): mandan sobre `--sin-cargar` y sobre `[simulacion]`, y el
-detalle de la ejecución dice cuáles corrió. Una tarea que no existe termina con error, sin trabajar. Sin
-`RPA_TAREAS` hace lo de siempre.
+El robot declara tres tareas en el Control Room:
+
+| Tarea | Qué hace |
+|---|---|
+| `cargar` | Carga una solicitud ficticia |
+| `trabajar` | Trabaja los ítems Pendiente de toda la cola, con las fallas simuladas |
+| `personales` | Carga una solicitud con datos personales ficticios (ver «Datos personales») y la trabaja: las filas impares terminan Completado y las pares No Completado (EX-N01) |
+
+«Ejecutar ahora» y cada programación del calendario marcan al menos una, y `ejecutar` las recibe en la variable
+`RPA_TAREAS` (por ejemplo, `RPA_TAREAS=cargar` o `RPA_TAREAS=personales`): mandan sobre `--sin-cargar` y sobre
+`[simulacion]`, y el detalle de la ejecución dice cuáles corrió. `personales` sola trabaja solo su solicitud; con
+`trabajar`, toda la cola. Las dos cargas son de `--items` ítems (por omisión, `items_por_carga`: 10, así que
+`personales` deja 5 y 5). Una tarea que no existe termina con error, sin trabajar. Sin `RPA_TAREAS` hace lo de siempre.
 
 ## Fallas simuladas
 
@@ -62,6 +70,10 @@ detalle de la ejecución dice cuáles corrió. Una tarea que no existe termina c
 Un ítem en revisión manual queda Pendiente, pero el robot no lo vuelve a tomar hasta que alguien lo reintente
 desde el Control Room. Si una ejecución se corta (Ctrl+C, corte de luz), el ítem en curso vuelve a Pendiente y la
 próxima ejecución lo retoma.
+
+Los ítems de la tarea `personales` no tienen fallas simuladas: traen en el `payload` cómo deben terminar
+(`resultado_previsto`: Completado o No Completado), los trabaje la ejecución que los trabaje. Los de las filas pares
+quedan No Completado con EX-N01 y el motivo «Excepción prevista por la prueba».
 
 ## En el Control Room
 
@@ -92,9 +104,18 @@ Para probar la conexión sin el agente de escritorio: `.venv\Scripts\python -m r
 ## Datos personales
 
 Cada ítem lleva en `personal` un teléfono **ficticio** que sale de su fila (`+56 9 0000 0001`, `+56 9 0000 0002`…),
-para probar cómo el Control Room muestra, busca y anonimiza los datos personales. Es lo único que viaja como dato
-personal (contrato del agente, «Datos personales»): `payload`, `progress`, `meta`, los detalles y la bitácora nunca
-los llevan.
+para probar cómo el Control Room muestra, busca y anonimiza los datos personales. Los de la tarea `personales` llevan
+los mismos cuatro datos que RPA0002, todos a todas luces ficticios:
+
+| Dato | Ejemplo | De dónde sale |
+|---|---|---|
+| Teléfono | `+56 9 0000 0001` | La fila |
+| Nombre | `Ana Modelo Borrador` | Un nombre al azar con dos apellidos que no son de nadie (Prueba, Ejemplo, Muestra…) |
+| RUT | `00.000.001-9` | La fila, con ceros adelante y su dígito verificador |
+| Correo | `ana.modelo.0001@ejemplo.invalid` | El nombre y la fila; `.invalid` no existe (RFC 2606) |
+
+`personal` es lo único que viaja como dato personal (contrato del agente, «Datos personales»): `payload`, `progress`,
+`meta`, los detalles y la bitácora nunca los llevan.
 
 El agente aplica los plazos que el Control Room entrega en cada latido (por omisión, 90 y 365 días), como máximo una
 vez por hora: a los X días de terminado un ítem borra su `personal` y a los Y días borra cada solicitud cuyos ítems
@@ -108,7 +129,7 @@ próximo comando.
 |---|---|
 | 0 | Terminó bien (o estaba en pausa) |
 | 3 | Quedaron ítems en revisión manual |
-| 5 | Quedaron ítems No Completado por datos inválidos |
+| 5 | Quedaron ítems No Completado (EX-N01): datos inválidos simulados o las excepciones previstas de `personales` |
 | 2 | Configuración inválida |
 | 1 | Error |
 | 70 | Error no controlado |
