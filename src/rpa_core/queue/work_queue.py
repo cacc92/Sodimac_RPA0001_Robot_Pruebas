@@ -22,7 +22,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -417,7 +417,7 @@ class WorkQueue:
         detail: str | None = None,
         status: str | None = None,
         tag: str | None = None,
-        progress: Mapping[str, Any] | None = None,
+        progress: Mapping[str, Any] | Callable[[str], Mapping[str, Any] | None] | None = None,
         exception_code: str | None = None,
         exception_detail: str | None = None,
         actor: str | None = None,
@@ -430,7 +430,9 @@ class WorkQueue:
         """Aplica el mismo cambio a varios ítems en una sola transacción: todos o ninguno.
 
         Con ``only_statuses`` solo cambia los ítems cuyo estatus, leído dentro de la transacción, es uno
-        de esos; los demás quedan igual. Devuelve los ítems que cambiaron, ya actualizados.
+        de esos; los demás quedan igual. ``progress`` puede ser lo que cambia en el avance de cada ítem según su
+        ``item_uid`` (por ejemplo, cuando cada uno vuelve a su propia etapa). Devuelve los ítems que cambiaron, ya
+        actualizados.
         """
         _check_change(status, False, reset_attempts)
         now = to_iso(self._clock.now())
@@ -441,7 +443,8 @@ class WorkQueue:
                 if only_statuses is not None and row["status"] not in only_statuses:
                     continue
                 self._apply(connection, row, now, event=event, detail=detail, status=status, tag=tag,
-                            progress=progress, exception_code=exception_code, exception_detail=exception_detail,
+                            progress=progress(item_uid) if callable(progress) else progress,
+                            exception_code=exception_code, exception_detail=exception_detail,
                             actor=actor, add_attempt=False, reset_attempts=reset_attempts,
                             observation_code=observation_code, observation_detail=observation_detail,
                             clear_codes=clear_codes)

@@ -101,7 +101,7 @@ def test_el_latido_lleva_el_estado_del_robot_con_el_formato_del_contrato(robot, 
 
     (beat,) = room.heartbeats
     assert set(beat) == {"agent", "process", "state", "sent_at"}
-    assert beat["agent"] == {"version": "1.0.0", "host": HOST, "pid": 4321, "started_at": "2026-11-19T12:00:00Z"}
+    assert beat["agent"] == {"version": "1.1.0", "host": HOST, "pid": 4321, "started_at": "2026-11-19T12:00:00Z"}
     assert beat["process"] == {"code": "RPA00166", "name": "Carga Promociones Pangui", "queue": QUEUE,
                                "version": "0.1.0"}
     state = beat["state"]
@@ -670,16 +670,17 @@ def test_sin_control_db_el_agente_no_aplica_los_plazos(robot, room):
     assert robot.queue.item(f"{request_id}:2").personal is not None and robot.queue.request(request_id) is not None
 
 
-def test_el_latido_declara_sus_intentos_y_los_estados_que_acepta_y_la_cola_lleva_la_observacion(robot, room):
+def test_el_latido_declara_sus_intentos_pero_no_estados_y_la_cola_lleva_la_observacion(robot, room):
     request_id = _load(robot.queue, "a.xlsx", 1)
     robot.queue.update_item(f"{request_id}:2", event="ENVIADO", status=COMPLETED, observation_code="OB-S04",
                             observation_detail="Falta el caso de seguimiento")
     process = ProcessInfo(code="RPA00166", name="Carga Promociones Pangui", queue=QUEUE, version="0.1.0",
-                          max_attempts=3, status_changes=("Pendiente", "No Completado"))
+                          max_attempts=3)
     client = ControlRoomClient(room.url, TOKEN, timeout_s=5)
     Agent(client, QueueReader(robot.queue.db_path, QUEUE), RunReader(robot.runs.db_path), process,
           clock=robot.clock, host=HOST, pid=4321).cycle()
     (beat,) = room.heartbeats
-    assert (beat["process"]["max_attempts"], beat["process"]["status_changes"]) == (3, ["Pendiente", "No Completado"])
+    assert beat["process"]["max_attempts"] == 3
+    assert "status_changes" not in beat["process"]  # «Cambiar estado» es del Control Room: el robot no declara estados
     item = room.items[f"{request_id}:2"]
     assert (item["observation_code"], item["observation_detail"]) == ("OB-S04", "Falta el caso de seguimiento")

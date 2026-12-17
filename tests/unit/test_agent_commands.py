@@ -326,3 +326,35 @@ def test_con_ejecutor_el_agente_aplica_los_plazos_con_su_control_db(robot, room)
 
     assert agent.control is robot.control and result.retention is not None
     assert robot.control.personal_data().applied_at == "2026-12-07T16:05:12Z"
+
+
+# --- «Cambiar estado» sin que el proceso lo arme -------------------------------------------------------------
+
+def _bare_agent(executor: CommandExecutor) -> None:
+    from rpa_core.agent import Agent, ProcessInfo
+
+    process = ProcessInfo(code="RPA9999", name="Proceso cualquiera", queue=QUEUE, version="1.0.0")
+    Agent(SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), process, executor=executor, host="SRV", pid=1)
+
+
+def test_el_agente_aplica_cambiar_estado_aunque_el_proceso_no_lo_arme(robot):
+    executor = _executor(robot)
+    assert "change_status" not in executor.handlers
+    _bare_agent(executor)
+    uid = robot.items[0].item_uid
+    robot.queue.update_item(uid, event="X", progress={"revision_manual": "EX-S02: revisar"})
+    _, outcome = executor.execute(_command("change_status", "s1", items=[uid], to="Pendiente"))
+    assert outcome.status == OK and outcome.detail.startswith("1 ítem a Pendiente")
+    item = robot.queue.item(uid)
+    assert item.status == PENDING and "revision_manual" not in item.progress
+    assert robot.queue.history(uid)[-1]["actor"] == "CONTROL_ROOM:ana.perez"
+
+
+def test_el_agente_no_reemplaza_el_cambiar_estado_del_proceso(robot):
+    def own(command: Command, work: WorkQueue) -> Outcome:
+        return Outcome(OK, "con las reglas del proceso")
+
+    robot.handlers["change_status"] = own
+    executor = _executor(robot)
+    _bare_agent(executor)
+    assert executor.handlers["change_status"] is own

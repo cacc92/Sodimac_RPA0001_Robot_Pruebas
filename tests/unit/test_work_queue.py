@@ -172,6 +172,20 @@ def test_varios_items_cambian_juntos_y_solo_los_del_estatus_pedido(tmp_path, clo
                                                                                      EXCEPTION)
 
 
+def test_el_avance_de_varios_items_puede_cambiar_segun_cada_uno(tmp_path, clock):
+    queue = _queue(tmp_path, clock)
+    request, items = _three(queue)
+    for item, stage in zip(items, ("a", "b", "c"), strict=True):
+        queue.update_item(item.item_uid, event="X", progress={"etapa": stage, "revision_manual": "EX-S09: revisar"})
+    keep = items[0].item_uid  # este vuelve con su avance; los otros, desde el principio
+    queue.update_items([item.item_uid for item in items], event="A_PENDIENTE",
+                       progress=lambda uid: {"revision_manual": None} if uid == keep
+                       else {"revision_manual": None, "etapa": None})
+    after = [item.progress for item in queue.items(request_id=request.request_id)]
+    assert [progress.get("etapa") for progress in after] == ["a", None, None]
+    assert not any("revision_manual" in progress for progress in after)
+
+
 def test_si_un_item_no_existe_no_cambia_ninguno(tmp_path, clock):
     queue = _queue(tmp_path, clock)
     request, items = _three(queue)
