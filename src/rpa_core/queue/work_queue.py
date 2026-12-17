@@ -147,6 +147,9 @@ class NewItem:
     personal: Mapping[str, str] | None = None
     """Datos personales del ítem, por ejemplo ``{"Teléfono": "+56 9 …"}``: el único lugar donde van (nunca en
     ``payload``). Hasta 20 pares; el nombre es un texto de 1 a 80 caracteres y el valor, uno de hasta 300."""
+    full_data: Mapping[str, Any] | None = None
+    """Con la cola en el Control Room: los datos completos del ítem (hasta 64 KB), por ejemplo las filas de la base de
+    donde salió. Son datos personales: el Control Room los muestra solo con permiso. La cola local los ignora."""
 
     def __post_init__(self) -> None:
         _check_personal(self.personal)
@@ -192,6 +195,8 @@ class ItemRecord:
     observation_code: str | None = None
     """Solo en un Completado: queda algo que una persona tiene que completar («Completado con observaciones»)."""
     observation_detail: str | None = None
+    lease: dict[str, Any] | None = None
+    """Con la cola en el Control Room: la ejecución que lo tiene tomado (``run_id``, ``host`` y hasta cuándo)."""
 
 
 @dataclass(frozen=True)

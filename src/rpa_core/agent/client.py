@@ -73,6 +73,20 @@ class PayloadRejectedError(ControlRoomError):
     retryable = False
 
 
+class ControlRoomAnswerError(PayloadRejectedError):
+    """Un 4xx con su código de error del contrato (por ejemplo, ``item_cambiado`` o ``robot_en_pausa``): el Control Room
+    respondió y no aplicó nada. ``answer`` es el cuerpo de la respuesta (puede traer el ítem o la solicitud)."""
+
+    code = "CONTROL_ROOM_RESPUESTA"
+
+    def __init__(self, message: str, *, status: int, error: str, answer: dict[str, Any],
+                 detail: str | None = None) -> None:
+        super().__init__(message, detail=detail)
+        self.status = status
+        self.error = error
+        self.answer = answer
+
+
 class ControlRoomClient:
     """Envía los cuerpos del contrato a ``{base_url}/api/agent/v1/<recurso>``."""
 
@@ -125,31 +139,50 @@ class ControlRoomClient:
     def post(self, resource: str, body: dict[str, Any]) -> dict[str, Any]:
         return self._send("POST", resource, body, timeout_s=self.timeout_s)
 
-    def _send(self, method: str, resource: str, body: dict[str, Any] | None, *, timeout_s: float) -> dict[str, Any]:
+    def call(self, method: str, resource: str, body: dict[str, Any] | None = None, *, key: str | None = None,
+             timeout_s: float | None = None) -> dict[str, Any]:
+        """Cualquier ruta del contrato; ``key`` va en ``Idempotency-Key`` (la cola en el Control Room)."""
+        headers = {"Idempotency-Key": key} if key else None
+        return self._send(method, resource, body, timeout_s=timeout_s or self.timeout_s, headers=headers)
+
+    def upload(self, resource: str, content: bytes, *, timeout_s: float | None = None) -> dict[str, Any]:
+        """``PUT`` con el archivo tal cual en el cuerpo (``PUT /files``)."""
+        return self._send("PUT", resource, None, timeout_s=timeout_s or max(self.timeout_s, 120), raw=content)
+
+    def download(self, resource: str, *, timeout_s: float | None = None) -> bytes:
+        """El contenido de una ruta que no responde JSON (``GET /files/{id}``)."""
+        return self._send("GET", resource, None, timeout_s=timeout_s or max(self.timeout_s, 120), binary=True)
+
+    def _send(self, method: str, resource: str, body: dict[str, Any] | None, *, timeout_s: float,
+              headers: dict[str, str] | None = None, raw: bytes | None = None, binary: bool = False) -> Any:
         url = f"{self.base_url}{API_PREFIX}/{resource}"
-        headers = {
+        sent = {
             "Authorization": f"Bearer {self._token}",
-            "Accept": "application/json",
+            "Accept": "application/octet-stream" if binary else "application/json",
             "User-Agent": USER_AGENT,
+            **(headers or {}),
         }
         data = None
         if body is not None:
             data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
-            headers["Content-Type"] = "application/json; charset=utf-8"
+            sent["Content-Type"] = "application/json; charset=utf-8"
+        elif raw is not None:
+            data = raw
+            sent["Content-Type"] = "application/octet-stream"
         request = urllib.request.Request(  # noqa: S310 - el esquema se validó en check_url (http/https)
-            url, data=data, method=method, headers=headers,
+            url, data=data, method=method, headers=sent,
         )
         name = resource.split("?", 1)[0]
         try:
             with self._opener.open(request, timeout=timeout_s) as response:
-                raw = response.read()
+                answer = response.read()
         except urllib.error.HTTPError as error:
             raise _http_error(name, error) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
             reason = getattr(error, "reason", error)
             raise ControlRoomUnavailableError(f"El Control Room no responde ({name})",
                                               detail=mask(str(reason))) from None
-        return _json(name, raw)
+        return answer if binary else _json(name, answer)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -205,13 +238,17 @@ def _http_error(resource: str, error: urllib.error.HTTPError) -> ControlRoomErro
     if status in (401, 403):
         what = "rechazó el token del robot" if status == 401 else "tiene desactivado este robot"
         return ControlRoomAuthError(f"El Control Room {what} (HTTP {status})", detail=detail)
-    if status == 409:
+    error_code = body.get("error") if isinstance(body.get("error"), str) else None
+    if status == 409 and error_code in (None, "watermark"):
         try:
             mark = int(body.get("queue_hist_id"))
         except (TypeError, ValueError):
             return ControlRoomUnavailableError(f"El Control Room respondió 409 sin marca de agua ({resource})",
                                                detail=detail)
         return WatermarkConflictError(mark, detail=detail)
+    if 400 <= status < 500 and status != 413 and error_code:
+        return ControlRoomAnswerError(f"El Control Room respondió {error_code} ({resource}, HTTP {status})",
+                                      status=status, error=error_code, answer=body, detail=detail)
     if status == 413:
         return PayloadTooLargeError(f"El Control Room rechazó el envío por tamaño ({resource})", detail=detail)
     if 300 <= status < 400:
