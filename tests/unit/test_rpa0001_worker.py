@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from rpa0001.loader import load_personal_request
 from rpa0001.settings import SimulationSettings
 from rpa0001.worker import (
     DATA,
@@ -15,10 +16,12 @@ from rpa0001.worker import (
     EX_TECHNICAL,
     MANUAL_REVIEW,
     OK,
+    PLANNED_EXCEPTION,
     REVIEW,
     TECHNICAL,
     Simulator,
     WorkSummary,
+    planned_of,
     process_items,
     workable,
 )
@@ -116,3 +119,34 @@ def test_la_simulacion_respeta_los_porcentajes():
     waits = []
     Simulator(SimulationSettings(segundos_min=1, segundos_max=2), rng=random.Random(1), sleep=waits.append).work()
     assert 1 <= waits[0] <= 2
+
+
+def test_los_items_con_resultado_previsto_terminan_asi_sin_fallas_simuladas(tmp_path: Path):
+    """La tarea «personales»: filas impares Completado y pares No Completado (EX-N01), aunque la simulación diga
+    otra cosa."""
+    queue, _other = loaded_queue(tmp_path / "rpa0001.db", 1)
+    request_id = load_personal_request(queue, 4, rng=random.Random(2)).request_id
+    everything_fails = SimulationSettings(segundos_min=0, segundos_max=0, porcentaje_negocio=50,
+                                          porcentaje_revision=50)
+    done = []
+    summary = process_items(queue, Simulator(everything_fails, rng=random.Random(1)), request_id=request_id,
+                            on_item=lambda item, result: done.append((item.row_number, result)))
+    assert statuses(queue, request_id) == [(1, COMPLETED, None, None), (2, EXCEPTION, EX_DATA, None),
+                                           (3, COMPLETED, None, None), (4, EXCEPTION, EX_DATA, None)]
+    assert done == [(1, OK), (2, DATA), (3, OK), (4, DATA)]
+    assert (summary.ok, summary.negocio, summary.revision, summary.reintentos) == (2, 2, 0, 0)
+    second = queue.items(request_id=request_id)[1]
+    assert second.exception_detail == f"{EX_DATA}: {PLANNED_EXCEPTION}: el ítem no se reintenta"
+    assert planned_of(second) == DATA and planned_of(queue.items(request_id=request_id)[0]) == OK
+    last = queue.history(second.item_uid)[-1]  # el Control Room muestra el evento tal cual, sin tildes
+    assert (last["event"], last["detail"]) == ("NO_COMPLETADO_PREVISTO", PLANNED_EXCEPTION)
+
+
+def test_con_una_solicitud_trabaja_solo_sus_items(tmp_path: Path):
+    queue, other = loaded_queue(tmp_path / "rpa0001.db", 2)
+    mine = load_personal_request(queue, 2, rng=random.Random(4)).request_id
+    assert len(workable(queue)) == 4 and len(workable(queue, mine)) == 2
+    summary = process_items(queue, ScriptedSimulator(), request_id=mine)
+    assert [status for _, status, _, _ in statuses(queue, other)] == [PENDING, PENDING]
+    assert [status for _, status, _, _ in statuses(queue, mine)] == [COMPLETED, EXCEPTION]  # lo previsto manda
+    assert summary.done == 2 and planned_of(queue.items(request_id=other)[0]) is None

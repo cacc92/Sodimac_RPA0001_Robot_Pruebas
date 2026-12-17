@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import random
+import re
 from pathlib import Path
 
 import pytest
 
 from rpa0001 import control_room
 from rpa0001.control_room import close_item, close_request, manual_review, process_info, retry_item
+from rpa0001.loader import QUEUE_NAME, load_personal_request
 from rpa0001.settings import load
 from rpa0001.worker import DATA, EX_CONTROL_ROOM, MANUAL_REVIEW, REVIEW, TECHNICAL, process_items
 from rpa_core.agent import NO_CHANGE, OK, REJECTED, Command
 from rpa_core.errors import ConfigurationError
-from rpa_core.queue import COMPLETED, EXCEPTION, PENDING
+from rpa_core.queue import COMPLETED, EXCEPTION, PENDING, WorkQueue
 from rpa_core.secrets import MemoryCredentialStore
 from tests.fake_control_room import TOKEN, FakeControlRoom
 from tests.rpa0001_support import ScriptedSimulator, loaded_queue, write_config
@@ -83,6 +87,9 @@ def test_los_textos_del_robot_cumplen_los_largos_del_contrato():
     assert set(texts["retry"]) == {"EX-S01", "EX-S02"}  # las revisiones manuales de la simulación
     assert all(0 < len(entry["confirm"]) <= 200 and len(entry["note"]) <= 500 for entry in texts["retry"].values())
     assert texts["request_meta"] == {"items": "Ítems cargados"}
+    assert list(texts["tasks"]) == ["cargar", "trabajar", "personales"] and len(texts["tasks"]) <= 20
+    assert all(re.fullmatch(r"[A-Za-z0-9_.:-]{1,40}", code) and 0 < len(name) <= 80
+               for code, name in texts["tasks"].items())
 
 
 def test_el_agente_envia_el_telefono_ficticio_y_aplica_los_plazos(tmp_path: Path):
@@ -99,3 +106,19 @@ def test_el_agente_envia_el_telefono_ficticio_y_aplica_los_plazos(tmp_path: Path
     assert [room.items[f"{request_id}:{row}"]["personal"] for row in (1, 2)] == [
         {"Teléfono": "+56 9 0000 0001"}, {"Teléfono": "+56 9 0000 0002"}]
     assert agent.control.personal_data().anonymize_after_days == 90
+
+
+def test_el_agente_envia_los_cuatro_datos_de_la_tarea_personales_solo_en_personal(tmp_path: Path):
+    with FakeControlRoom() as room:
+        settings = load("dev", write_config(tmp_path, f'[control_room]\nurl = "{room.url}"\n'))
+        queue = WorkQueue(settings.queue_db, QUEUE_NAME, actor="ROBOT")
+        request = load_personal_request(queue, 2, rng=random.Random(9))
+        process_items(queue, ScriptedSimulator())
+        control_room.build_agent(settings, TOKEN).cycle()
+
+    sent = [room.items[item.item_uid] for item in queue.items(request_id=request.request_id)]
+    assert [list(item["personal"]) for item in sent] == [["Teléfono", "Nombre", "RUT", "Correo"]] * 2
+    assert [(item["status"], item["exception_code"]) for item in sent] == [(COMPLETED, None), (EXCEPTION, "EX-N01")]
+    for item in sent:
+        rest = json.dumps({key: value for key, value in item.items() if key != "personal"}, ensure_ascii=False)
+        assert not any(value in rest for value in item["personal"].values())  # en ningún otro campo

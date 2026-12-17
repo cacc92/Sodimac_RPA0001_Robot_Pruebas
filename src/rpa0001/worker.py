@@ -10,6 +10,8 @@
 
 - Un ítem en revisión manual queda Pendiente con ``progress["revision_manual"]``: el robot no lo vuelve a tomar
   solo; se reintenta desde el Control Room (``control_room.retry_item``).
+- Los ítems de la tarea «personales» traen en el ``payload`` cómo deben terminar (``resultado_previsto``): Completado
+  o No Completado (EX-N01), sin fallas simuladas, los trabaje la ejecución que los trabaje.
 - Si quedaron ítems Procesando de una ejecución que se cortó, vuelven a Pendiente al partir (se llama con el
   candado del trabajo tomado, así que esa ejecución ya no corre).
 - Nada de esto toca un sistema real.
@@ -23,6 +25,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from rpa0001.loader import PLANNED
 from rpa0001.settings import SimulationSettings
 from rpa_core.queue import COMPLETED, EXCEPTION, PENDING, WORKING, ItemRecord, StaleItemError, WorkQueue
 from rpa_core.runs import PauseState
@@ -36,6 +39,7 @@ ROBOT = "ROBOT"
 
 OK, DATA, TECHNICAL, REVIEW = "ok", "negocio", "sistema", "revision"
 """Lo que le pasa a un intento según la simulación."""
+PLANNED_EXCEPTION = "Excepción prevista por la prueba (la tarea «personales» deja en excepción las filas pares)"
 
 
 class Simulator:
@@ -91,9 +95,16 @@ def manual_review_of(item: ItemRecord) -> str | None:
     return str(reason) if reason else None
 
 
-def workable(queue: WorkQueue) -> list[ItemRecord]:
-    """Los Pendiente que el robot toma solo (sin revisión manual): primero los de menos intentos."""
-    items = [item for item in queue.items(status=PENDING) if not manual_review_of(item)]
+def planned_of(item: ItemRecord) -> str | None:
+    """Cómo debe terminar un ítem de la tarea «personales» (``OK`` o ``DATA``), o ``None`` si no lo trae."""
+    planned = item.payload.get(PLANNED)
+    return {COMPLETED: OK, EXCEPTION: DATA}.get(planned) if isinstance(planned, str) else None
+
+
+def workable(queue: WorkQueue, request_id: str | None = None) -> list[ItemRecord]:
+    """Los Pendiente que el robot toma solo (sin revisión manual), de toda la cola o de una solicitud: primero los de
+    menos intentos."""
+    items = [item for item in queue.items(request_id=request_id, status=PENDING) if not manual_review_of(item)]
     return sorted(items, key=lambda item: (item.attempts, item.item_id))
 
 
@@ -119,8 +130,10 @@ def process_items(
     on_item: Callable[[ItemRecord, str], None] = lambda item, result: None,
     limit: int | None = None,
     summary: WorkSummary | None = None,
+    request_id: str | None = None,
 ) -> WorkSummary:
-    """Trabaja los Pendiente hasta que no quede ninguno, se llegue a ``limit`` ítems terminados o haya pausa.
+    """Trabaja los Pendiente (de toda la cola o de la solicitud ``request_id``) hasta que no quede ninguno, se llegue
+    a ``limit`` ítems terminados o haya pausa.
 
     ``progress(hechos, total)`` se llama al partir y después de cada ítem; ``on_item(ítem, resultado)``, al
     terminar cada intento. Un Ctrl+C devuelve a Pendiente el ítem en curso y sigue hacia arriba; lo hecho
@@ -130,7 +143,7 @@ def process_items(
     summary.resumed = resume_interrupted(queue)
     max_attempts = simulator.settings.max_intentos
     while True:
-        pending = workable(queue)
+        pending = workable(queue, request_id)
         progress(summary.done, summary.done + len(pending))
         if not pending or (limit is not None and summary.done >= limit):
             return summary
@@ -144,7 +157,7 @@ def process_items(
             summary.touched.append(item.item_uid)
         try:
             seconds = simulator.work()
-            result = simulator.outcome()
+            result = planned_of(item) or simulator.outcome()
         except KeyboardInterrupt:
             queue.update_item(item.item_uid, event="INTERRUMPIDO", status=PENDING, actor=ROBOT,
                               detail="Ejecución cancelada (Ctrl+C) mientras se trabajaba el ítem: vuelve a Pendiente")
@@ -180,10 +193,12 @@ def _finish(queue: WorkQueue, item: ItemRecord, result: str, seconds: float, max
                           progress={"resultado": "OK"}, detail=f"Procesado (simulado) en {seconds:.1f} s")
         return OK
     if result == DATA:
-        queue.update_item(uid, event="DATO_INVALIDO", status=EXCEPTION, tag=TAG_EXCEPTION, actor=ROBOT,
-                          exception_code=EX_DATA,
-                          exception_detail=f"{EX_DATA}: Dato inválido (simulado): el ítem no se reintenta",
-                          detail="Dato inválido (simulado)")
+        planned = planned_of(item) == DATA
+        reason = PLANNED_EXCEPTION if planned else "Dato inválido (simulado)"
+        # El Control Room muestra el evento como texto («No completado previsto»): sin palabras que lleven tilde.
+        queue.update_item(uid, event="NO_COMPLETADO_PREVISTO" if planned else "DATO_INVALIDO", status=EXCEPTION,
+                          tag=TAG_EXCEPTION, actor=ROBOT, exception_code=EX_DATA,
+                          exception_detail=f"{EX_DATA}: {reason}: el ítem no se reintenta", detail=reason)
         return DATA
     if result == TECHNICAL and item.attempts < max_attempts:
         queue.update_item(uid, event="REINTENTO", status=PENDING, actor=ROBOT,
