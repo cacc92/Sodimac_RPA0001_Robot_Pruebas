@@ -7,6 +7,7 @@ from contextlib import closing
 
 import pytest
 
+from rpa_core.errors import ConfigurationError
 from rpa_core.queue import (
     COMPLETED,
     EXCEPTION,
@@ -182,7 +183,7 @@ def test_si_un_item_no_existe_no_cambia_ninguno(tmp_path, clock):
 # --- datos personales ------------------------------------------------------------------------------------
 
 
-def test_una_base_de_la_version_2_se_migra_a_la_3_sin_perder_nada(tmp_path, clock):
+def test_una_base_de_la_version_2_se_migra_a_la_ultima_sin_perder_nada(tmp_path, clock):
     path = tmp_path / "cola.db"
     with closing(sqlite3.connect(path)) as connection:  # como la dejó un robot de la versión 2
         for number in (1, 2):
@@ -206,7 +207,7 @@ def test_una_base_de_la_version_2_se_migra_a_la_3_sin_perder_nada(tmp_path, cloc
     queue = _queue(tmp_path, clock)
 
     with QueueReader(path, "Q_PRUEBA").snapshot() as snapshot:
-        assert (snapshot.schema(), snapshot.db_id()) == (3, identity)
+        assert (snapshot.schema(), snapshot.db_id()) == (4, identity)
     item = queue.item("R1:2")
     assert (item.status, item.payload, item.personal, item.personal_cleared_at) == (PENDING, {"x": 1}, None, None)
     request = queue.add_request(source="carpeta", source_name="b.xlsx", content_sha256="b",
@@ -374,3 +375,23 @@ def test_con_plazos_sin_sentido_no_hace_nada(tmp_path, clock, anonymize, delete)
 
     assert queue.apply_personal_data_retention(clock.now(), anonymize, delete) == RetentionResult()
     assert queue.item(f"{request.request_id}:2").personal == PHONE
+
+
+def test_una_observacion_vive_solo_en_un_completado(tmp_path, clock):
+    """Completado con observaciones: se puede anotar al terminar o después; se borra si el ítem deja de ser
+    Completado, y ``clear_codes`` borra antes la excepción y la observación que tenía."""
+    queue = _queue(tmp_path, clock)
+    request = queue.add_request(source="carpeta", source_name="a.xlsx", content_sha256="obs",
+                                items=[NewItem(2, "111", {"x": 1}), NewItem(3, "222", {"x": 2})])
+    first, second = (item.item_uid for item in queue.items(request_id=request.request_id))
+    queue.update_item(first, event="ENVIADO", status=COMPLETED)
+    item = queue.update_item(first, event="SIN_CASO", observation_code="OB-S04", observation_detail="Falta el caso")
+    assert (item.status, item.observation_code, item.observation_detail) == (COMPLETED, "OB-S04", "Falta el caso")
+    with pytest.raises(ConfigurationError, match="solo en un ítem Completado"):
+        queue.update_item(second, event="X", observation_code="OB-S04")
+    item = queue.update_item(first, event="REABIERTO", status=PENDING)
+    assert (item.observation_code, item.observation_detail) == (None, None)  # deja de ser Completado
+    queue.update_item(second, event="FALLA", status=EXCEPTION, exception_code="EX-S01", exception_detail="falla")
+    (item,) = queue.update_items([second], event="RESUELTO", status=COMPLETED, clear_codes=True,
+                                 observation_code="OB-M01", observation_detail="OB-M01: hecho a mano")
+    assert (item.exception_code, item.exception_detail, item.observation_code) == (None, None, "OB-M01")

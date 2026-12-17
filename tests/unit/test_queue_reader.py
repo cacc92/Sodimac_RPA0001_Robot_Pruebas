@@ -34,7 +34,7 @@ def test_lee_solicitudes_bitacora_e_items_de_su_cola(tmp_path, clock):
     queue.update_item(f"{request_id}:3", event="CODIGO_LEIDO", progress={"codigo": 215001})
 
     with QueueReader(queue.db_path, QUEUE).snapshot() as snapshot:
-        assert snapshot.schema() == 3
+        assert snapshot.schema() == 4
         assert [request.request_id for request in snapshot.requests()] == [request_id]
         history = snapshot.history_after(0, 100)
         assert [row["event"] for row in history] == ["CREADO", "CREADO", "CREADO", "CODIGO_LEIDO"]

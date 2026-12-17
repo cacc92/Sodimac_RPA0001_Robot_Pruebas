@@ -109,6 +109,10 @@ _MIGRATIONS: dict[int, str] = {
         value TEXT NOT NULL
     );
     """,
+    4: """
+    ALTER TABLE queue_item ADD COLUMN observation_code TEXT;
+    ALTER TABLE queue_item ADD COLUMN observation_detail TEXT;
+    """,
 }
 
 
@@ -185,6 +189,9 @@ class ItemRecord:
     """Datos personales del ítem (``None`` si no tiene o si ya se anonimizaron)."""
     personal_cleared_at: str | None = None
     """Cuándo se anonimizaron sus datos personales (``None`` si no se han anonimizado)."""
+    observation_code: str | None = None
+    """Solo en un Completado: queda algo que una persona tiene que completar («Completado con observaciones»)."""
+    observation_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -367,6 +374,9 @@ class WorkQueue:
         expect_progress: Mapping[str, Any] | None = None,
         add_attempt: bool = False,
         reset_attempts: bool = False,
+        observation_code: str | None = None,
+        observation_detail: str | None = None,
+        clear_codes: bool = False,
     ) -> ItemRecord:
         """Actualiza el ítem y anota el evento en su bitácora, todo en una sola transacción.
 
@@ -375,6 +385,9 @@ class WorkQueue:
         actualiza si el avance guardado tiene esos valores (``None`` = la clave no existe); si no,
         levanta ``StaleItemError`` sin cambiar nada. Así dos ejecuciones no toman el mismo paso.
         ``reset_attempts`` deja los intentos en 0 (por ejemplo, al reintentar desde el Control Room).
+        ``observation_code`` y ``observation_detail`` dejan una observación (solo en un Completado: «Completado con
+        observaciones»); ``clear_codes`` borra antes la excepción y la observación que tenía. Al dejar de ser
+        Completado, la observación se borra sola.
         """
         _check_change(status, add_attempt, reset_attempts)
         now = to_iso(self._clock.now())
@@ -389,7 +402,8 @@ class WorkQueue:
                     )
             self._apply(connection, row, now, event=event, detail=detail, status=status, tag=tag, progress=progress,
                         exception_code=exception_code, exception_detail=exception_detail, actor=actor,
-                        add_attempt=add_attempt, reset_attempts=reset_attempts)
+                        add_attempt=add_attempt, reset_attempts=reset_attempts, observation_code=observation_code,
+                        observation_detail=observation_detail, clear_codes=clear_codes)
         updated = self.item(item_uid)
         if updated is None:  # pragma: no cover - la transacción ya confirmó el cambio
             raise RuntimeError(f"No se encontró el ítem {item_uid} recién actualizado")
@@ -409,6 +423,9 @@ class WorkQueue:
         actor: str | None = None,
         only_statuses: Collection[str] | None = None,
         reset_attempts: bool = False,
+        observation_code: str | None = None,
+        observation_detail: str | None = None,
+        clear_codes: bool = False,
     ) -> list[ItemRecord]:
         """Aplica el mismo cambio a varios ítems en una sola transacción: todos o ninguno.
 
@@ -425,7 +442,9 @@ class WorkQueue:
                     continue
                 self._apply(connection, row, now, event=event, detail=detail, status=status, tag=tag,
                             progress=progress, exception_code=exception_code, exception_detail=exception_detail,
-                            actor=actor, add_attempt=False, reset_attempts=reset_attempts)
+                            actor=actor, add_attempt=False, reset_attempts=reset_attempts,
+                            observation_code=observation_code, observation_detail=observation_detail,
+                            clear_codes=clear_codes)
                 changed.append(item_uid)
         return [record for record in (self.item(uid) for uid in changed) if record is not None]
 
@@ -453,6 +472,9 @@ class WorkQueue:
         actor: str | None,
         add_attempt: bool,
         reset_attempts: bool,
+        observation_code: str | None = None,
+        observation_detail: str | None = None,
+        clear_codes: bool = False,
     ) -> None:
         merged = json.loads(row["progress_json"] or "{}")
         for key, value in (progress or {}).items():
@@ -461,16 +483,25 @@ class WorkQueue:
             else:
                 merged[key] = value
         new_status = status or row["status"]
+        if observation_code is not None and new_status != COMPLETED:
+            raise ConfigurationError("Una observación va solo en un ítem Completado («Completado con observaciones»)")
         finished_at = now if status in (COMPLETED, EXCEPTION) else row["finished_at"]
+        old = {key: (None if clear_codes else _column(row, key))
+               for key in ("exception_code", "exception_detail", "observation_code", "observation_detail")}
+        observed = (observation_code if observation_code is not None else old["observation_code"],
+                    observation_detail if observation_detail is not None else old["observation_detail"])
+        if new_status != COMPLETED:
+            observed = (None, None)  # una observación solo vive en un Completado
         connection.execute(
             "UPDATE queue_item SET status = ?, tag = ?, exception_code = ?, exception_detail = ?,"
-            " progress_json = ?, finished_at = ?, attempts = CASE WHEN ? THEN 0 ELSE attempts + ? END"
+            " progress_json = ?, finished_at = ?, attempts = CASE WHEN ? THEN 0 ELSE attempts + ? END,"
+            " observation_code = ?, observation_detail = ?"
             " WHERE item_uid = ?",
             (new_status, tag if tag is not None else row["tag"],
-             exception_code if exception_code is not None else row["exception_code"],
-             exception_detail if exception_detail is not None else row["exception_detail"],
+             exception_code if exception_code is not None else old["exception_code"],
+             exception_detail if exception_detail is not None else old["exception_detail"],
              json.dumps(merged, ensure_ascii=False, default=str), finished_at, 1 if reset_attempts else 0,
-             1 if add_attempt else 0, row["item_uid"]),
+             1 if add_attempt else 0, *observed, row["item_uid"]),
         )
         connection.execute(
             "INSERT INTO item_history (item_uid, at, actor, event, status_before, status_after, detail)"
@@ -645,6 +676,12 @@ def _request(row: sqlite3.Row) -> RequestRecord:
     )
 
 
+def _column(row: sqlite3.Row, key: str) -> Any:
+    """Una columna que una base anterior todavía no tiene (la lee el agente antes de que el robot la migre)."""
+    columns = row.keys()  # ``key in row`` buscaría entre los valores de la fila, no entre las columnas
+    return row[key] if key in columns else None
+
+
 def _item(row: sqlite3.Row) -> ItemRecord:
     columns = row.keys()  # una base de la versión 2 (la lee el agente antes de que el robot la migre) no los tiene
     personal = row["personal_json"] if "personal_json" in columns else None
@@ -666,4 +703,6 @@ def _item(row: sqlite3.Row) -> ItemRecord:
         progress=json.loads(row["progress_json"] or "{}"),
         personal=json.loads(personal) if personal else None,
         personal_cleared_at=row["personal_cleared_at"] if "personal_cleared_at" in columns else None,
+        observation_code=_column(row, "observation_code"),
+        observation_detail=_column(row, "observation_detail"),
     )

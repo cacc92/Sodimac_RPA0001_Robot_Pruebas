@@ -105,7 +105,7 @@ def test_el_latido_lleva_el_estado_del_robot_con_el_formato_del_contrato(robot, 
     assert beat["process"] == {"code": "RPA00166", "name": "Carga Promociones Pangui", "queue": QUEUE,
                                "version": "0.1.0"}
     state = beat["state"]
-    assert (state["paused"], state["queue_schema"], state["queue_ok"], state["error"]) == (False, 3, True, None)
+    assert (state["paused"], state["queue_schema"], state["queue_ok"], state["error"]) == (False, 4, True, None)
     assert state["queue_last_hist_id"] == 1 and re.fullmatch(r"[0-9a-f]{64}", state["queue_db_id"])
     assert state["current_run"]["run_id"] == run.run_id
     assert state["current_run"]["progress"] == {"step": "spf", "done": 1, "total": 3}
@@ -152,7 +152,7 @@ def test_la_primera_sincronizacion_envia_todo_en_lotes_encadenados(robot, room):
     assert (result.queue_batches, result.history_sent, result.requests_sent) == (3, 10, 2)
     assert set(calls[0]) == {"queue", "schema", "after_hist_id", "up_to_hist_id", "requests", "request_ids",
                              "items", "history"}
-    assert calls[0]["queue"] == QUEUE and calls[0]["schema"] == 3
+    assert calls[0]["queue"] == QUEUE and calls[0]["schema"] == 4
 
 
 def test_despues_solo_envia_lo_nuevo_y_la_lista_de_solicitudes_en_cada_ciclo(robot, room):
@@ -668,3 +668,18 @@ def test_sin_control_db_el_agente_no_aplica_los_plazos(robot, room):
 
     assert _agent(robot, room).cycle().retention is None
     assert robot.queue.item(f"{request_id}:2").personal is not None and robot.queue.request(request_id) is not None
+
+
+def test_el_latido_declara_sus_intentos_y_los_estados_que_acepta_y_la_cola_lleva_la_observacion(robot, room):
+    request_id = _load(robot.queue, "a.xlsx", 1)
+    robot.queue.update_item(f"{request_id}:2", event="ENVIADO", status=COMPLETED, observation_code="OB-S04",
+                            observation_detail="Falta el caso de seguimiento")
+    process = ProcessInfo(code="RPA00166", name="Carga Promociones Pangui", queue=QUEUE, version="0.1.0",
+                          max_attempts=3, status_changes=("Pendiente", "No Completado"))
+    client = ControlRoomClient(room.url, TOKEN, timeout_s=5)
+    Agent(client, QueueReader(robot.queue.db_path, QUEUE), RunReader(robot.runs.db_path), process,
+          clock=robot.clock, host=HOST, pid=4321).cycle()
+    (beat,) = room.heartbeats
+    assert (beat["process"]["max_attempts"], beat["process"]["status_changes"]) == (3, ["Pendiente", "No Completado"])
+    item = room.items[f"{request_id}:2"]
+    assert (item["observation_code"], item["observation_detail"]) == ("OB-S04", "Falta el caso de seguimiento")

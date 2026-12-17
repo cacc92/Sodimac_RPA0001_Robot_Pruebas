@@ -95,6 +95,11 @@ class ProcessInfo:
     queue: str
     version: str
     texts: Mapping[str, Any] | None = None
+    max_attempts: int | None = None
+    """Cuántas veces intenta el proceso un ítem con un error del proceso antes de dejarlo No Completado."""
+    status_changes: tuple[str, ...] = ()
+    """Los estados a los que el proceso acepta pasar ítems con ``change_status`` (contrato, «Cambiar el estado de
+    ítems»); vacío: el Control Room ofrece los comandos de antes."""
 
 
 @dataclass
@@ -348,7 +353,10 @@ class Agent:
             "agent": {"version": self.version, "host": self.host, "pid": self.pid, "started_at": self._started_at},
             "process": {"code": self.process.code, "name": self.process.name, "queue": self.process.queue,
                         "version": self.process.version,
-                        **({"texts": dict(self.process.texts)} if self.process.texts else {})},
+                        **({"texts": dict(self.process.texts)} if self.process.texts else {}),
+                        **({"max_attempts": self.process.max_attempts} if self.process.max_attempts else {}),
+                        **({"status_changes": list(self.process.status_changes)}
+                           if self.process.status_changes else {})},
             "state": state,
             "sent_at": to_iso(self._clock.now()),
         }
