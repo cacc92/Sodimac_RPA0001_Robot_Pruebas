@@ -178,5 +178,9 @@ personales que aplica el agente (la versión 3 de `control.db`), que todavía no
 4: datos personales y la observación de un ítem Completado) y «Cambiar estado» (`agent/status_change.py`, que el
 agente registra solo para cualquier proceso con las reglas del Control Room; `max_attempts` en el latido) son iguales
 en los dos. `rpa_core/central` (la cola en el Control Room, el buzón, las ejecuciones, el registro técnico y el paso
-de la cola; agente 2.0.0) se escribió aquí y se copia igual a los demás robots. `src\rpa0001` es el proceso. Las
-pruebas usan un Control Room falso con la cola central (`tests/fake_central.py`).
+de la cola; agente 2.0.0) se escribió aquí y se copia igual a los demás robots. Lo que agregaron los otros robots
+también está aquí: el proceso puede fijar el `request_id` de una carga (RPA0002 sigue anotando sus avisos aunque el
+Control Room no responda), una carga o un cambio de muchos ítems queda entero en el buzón, `update_items` acepta lo
+propio de cada ítem (detalle, avance, datos personales y completos) y parte por tamaño, y `take_next` toma solo entre
+los ítems que elige el proceso (`item_uids`, también en revisión manual si se pide esa fila: RPA00166). `src\rpa0001`
+es el proceso. Las pruebas usan un Control Room falso con la cola central (`tests/fake_central.py`).
