@@ -15,6 +15,8 @@
   o No Completado (EX-N01), sin fallas simuladas, los trabaje la ejecución que los trabaje.
 - Si quedaron ítems Procesando de una ejecución que se cortó, vuelven a Pendiente al partir (se llama con el
   candado del trabajo tomado, así que esa ejecución ya no corre).
+- Con la cola en el Control Room (``ControlRoomQueue``), cada ítem se toma con préstamo (``take_next``): la pausa la
+  dice el Control Room al tomarlo, y los que quedaron tomados por una ejecución que se cortó los suelta él solo.
 - Nada de esto toca un sistema real.
 """
 
@@ -28,6 +30,7 @@ from dataclasses import dataclass, field
 
 from rpa0001.loader import PLANNED
 from rpa0001.settings import SimulationSettings
+from rpa_core.central import RobotPausedError
 from rpa_core.queue import COMPLETED, EXCEPTION, PENDING, WORKING, ItemRecord, StaleItemError, WorkQueue
 from rpa_core.runs import PauseState
 
@@ -116,8 +119,9 @@ def label(item: ItemRecord) -> str:
 
 
 def resume_interrupted(queue: WorkQueue) -> int:
-    """Devuelve a Pendiente los ítems que quedaron Procesando de una ejecución que se cortó."""
-    stuck = [item.item_uid for item in queue.items(status=WORKING)]
+    """Devuelve a Pendiente los ítems que quedaron Procesando de una ejecución que se cortó. Con la cola en el Control
+    Room, solo los que no tiene tomados nadie (los tomados los suelta el Control Room al vencer su préstamo)."""
+    stuck = [item.item_uid for item in queue.items(status=WORKING) if not item.lease]
     if stuck:
         queue.update_items(stuck, event="RETOMADO", status=PENDING, actor=ROBOT, only_statuses=(WORKING,),
                            detail="Quedó Procesando de una ejecución que se cortó: vuelve a Pendiente")
@@ -145,6 +149,7 @@ def process_items(
     summary = summary if summary is not None else WorkSummary()
     summary.resumed = resume_interrupted(queue)
     max_attempts = simulator.settings.max_intentos
+    central = hasattr(queue, "take_next")
     while True:
         pending = workable(queue, request_id)
         progress(summary.done, summary.done + len(pending))
@@ -153,7 +158,16 @@ def process_items(
         if pause() is not None:
             summary.stopped_by_pause = True
             return summary
-        item = _take(queue, pending[0])
+        if central:
+            try:
+                item = queue.take_next(request_id=request_id)  # type: ignore[attr-defined]
+            except RobotPausedError:
+                summary.stopped_by_pause = True
+                return summary
+            if item is None:
+                return summary
+        else:
+            item = _take(queue, pending[0])
         if item is None:
             continue
         if item.item_uid not in summary.touched:
