@@ -52,6 +52,7 @@ from rpa_core.agent.client import (
 )
 from rpa_core.agent.commands import CommandExecutor
 from rpa_core.agent.payloads import ManualReview, digest, hide_user_dirs, history_payload, item_payload, request_payload
+from rpa_core.agent.status_change import CHANGE_STATUS, status_change_handler
 from rpa_core.logs import mask
 from rpa_core.queue.reader import QueueNotFoundError, QueueReader
 from rpa_core.queue.work_queue import RetentionResult, WorkQueue
@@ -60,7 +61,7 @@ from rpa_core.timeutil import Clock, SystemClock, from_iso, to_iso
 
 log = logging.getLogger(__name__)
 
-AGENT_VERSION = "1.0.0"
+AGENT_VERSION = "1.1.0"
 AUTH_RETRY_S = 300
 """Con 401/403 el agente reintenta cada 5 min: alguien debe corregir la credencial o reactivar el robot."""
 MAX_BACKOFF_S = 300
@@ -97,9 +98,6 @@ class ProcessInfo:
     texts: Mapping[str, Any] | None = None
     max_attempts: int | None = None
     """Cuántas veces intenta el proceso un ítem con un error del proceso antes de dejarlo No Completado."""
-    status_changes: tuple[str, ...] = ()
-    """Los estados a los que el proceso acepta pasar ítems con ``change_status`` (contrato, «Cambiar el estado de
-    ítems»); vacío: el Control Room ofrece los comandos de antes."""
 
 
 @dataclass
@@ -190,6 +188,9 @@ class Agent:
         self._acked_runs: dict[str, str] = {}
         """``updated_at`` de cada ejecución ya confirmada (solo las de la marca actual en adelante)."""
         self.executor = executor
+        if executor is not None and CHANGE_STATUS not in executor.handlers:
+            # «Cambiar estado» es del Control Room: el agente lo aplica para cualquier proceso, con sus reglas generales
+            executor.handlers[CHANGE_STATUS] = status_change_handler(manual_review=manual_review)
         self._monotonic = monotonic or time.monotonic
         self._commands_retry_at = 0.0
         """Hasta cuándo no se piden comandos (el Control Room respondió que no los atiende)."""
@@ -354,9 +355,7 @@ class Agent:
             "process": {"code": self.process.code, "name": self.process.name, "queue": self.process.queue,
                         "version": self.process.version,
                         **({"texts": dict(self.process.texts)} if self.process.texts else {}),
-                        **({"max_attempts": self.process.max_attempts} if self.process.max_attempts else {}),
-                        **({"status_changes": list(self.process.status_changes)}
-                           if self.process.status_changes else {})},
+                        **({"max_attempts": self.process.max_attempts} if self.process.max_attempts else {})},
             "state": state,
             "sent_at": to_iso(self._clock.now()),
         }

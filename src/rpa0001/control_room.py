@@ -3,9 +3,9 @@
 El agente (``rpa_core.agent``) es genérico; aquí van las piezas de este proceso, con las mismas reglas que
 RPA00166 (contrato ``docs/contrato-agente.md`` del repo del Control Room, «Comandos»):
 
-- ``change_status`` («Cambiar estado», el de hoy): uno o varios ítems pasan al estado que elige la persona, con
-  las reglas generales del contrato (``rpa_core.agent.status_change``). Pasar a Pendiente quita la revisión manual
-  y deja los intentos en cero. Es un robot de pruebas: no agrega reglas propias.
+- ``change_status`` («Cambiar estado»): es del Control Room y lo aplica el agente con sus reglas generales
+  (``rpa_core.agent.status_change``). Pasar a Pendiente quita la revisión manual y deja los intentos en cero. Es un
+  robot de pruebas: no agrega reglas; solo pone el Tag de cada estado.
 - Los de antes, para un Control Room anterior: ``retry_item``, solo un ítem en revisión manual (EX-S02): vuelve a
   Pendiente, con los intentos en cero (un dato inválido, EX-N01, nunca se reintenta); ``close_item`` /
   ``close_request``: Pendiente o Procesando → No Completado con EX-M01.
@@ -50,7 +50,6 @@ from rpa_core.agent import (
     OK,
     REJECTED,
     RETRY_ITEM,
-    STATUS_TARGETS,
     Agent,
     Command,
     CommandExecutor,
@@ -105,14 +104,13 @@ del contrato: si no, el Control Room ignora todos los textos."""
 
 
 def process_info(max_attempts: int = 3) -> ProcessInfo:
-    """Lo que declara en el latido: sus textos, sus intentos (``simulacion.max_intentos``) y que acepta «Cambiar
-    estado» a los tres estados."""
+    """Lo que declara en el latido: sus textos y sus intentos (``simulacion.max_intentos``)."""
     try:
         version = metadata.version(PACKAGE)
     except metadata.PackageNotFoundError:
         version = "desconocida"
     return ProcessInfo(code=PROCESS_CODE, name=PROCESS_NAME, queue=QUEUE_NAME, version=version, texts=TEXTS,
-                       max_attempts=max_attempts, status_changes=STATUS_TARGETS)
+                       max_attempts=max_attempts)
 
 
 def manual_review(item: Mapping[str, Any]) -> str | None:
@@ -221,8 +219,8 @@ def _close(queue: WorkQueue, command: Command, uids: list[str]) -> list[ItemReco
 
 
 def queue_handlers() -> dict[str, QueueHandler]:
-    change_status = status_change_handler(
-        manual_review=manual_review, clear_progress={MANUAL_REVIEW: None},
+    change_status = status_change_handler(  # las reglas son las del Control Room: este robot solo pone sus Tags
+        manual_review=manual_review,
         tags={"Pendiente": TAG_PENDING, "Completado con observaciones": TAG_DONE, "No Completado": TAG_EXCEPTION})
     return {CHANGE_STATUS: change_status, RETRY_ITEM: retry_item, CLOSE_ITEM: close_item,
             CLOSE_REQUEST: close_request}

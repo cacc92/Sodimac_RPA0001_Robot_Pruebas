@@ -139,10 +139,10 @@ def change(to: str, *uids: str) -> Command:
                    requested_by="ana.perez", requested_at="2026-12-17T15:00:00Z", reason="Revisado en el sistema")
 
 
-def test_declara_los_tres_estados_y_sus_intentos():
+def test_declara_sus_intentos_pero_no_los_estados():
     info = process_info(5)
-    assert info.status_changes == ("Pendiente", "Completado con observaciones", "No Completado")
     assert info.max_attempts == 5
+    assert not hasattr(info, "status_changes")  # «Cambiar estado» es del Control Room
 
 
 def test_cambia_el_estado_de_varios_items_con_las_reglas_generales(tmp_path: Path):
@@ -177,6 +177,33 @@ def test_cambia_el_estado_de_varios_items_con_las_reglas_generales(tmp_path: Pat
     assert closed.status == OK and closed.detail == "2 ítems a No Completado"
     item = queue.item(data.item_uid)
     assert (item.status, item.exception_code, item.observation_code) == (EXCEPTION, EX_CONTROL_ROOM, None)
+
+
+def test_sin_armar_nada_el_manejador_quita_la_revision_manual(tmp_path: Path):
+    from rpa_core.agent import status_change_handler
+
+    queue, request_id = loaded_queue(tmp_path / "rpa0001.db", 2)
+    review, pending = queue.items(request_id=request_id)
+    queue.update_item(review.item_uid, event="X", progress={MANUAL_REVIEW: "EX-S02: revisión simulada"})
+    handle = status_change_handler()  # el que registra el agente para cualquier proceso
+    outcome = handle(change("Pendiente", review.item_uid, pending.item_uid), queue)
+    assert (outcome.status, outcome.detail) == (OK, "1 ítem a Pendiente; 1 no: ya estaban así (1)")
+    assert MANUAL_REVIEW not in queue.item(review.item_uid).progress
+    assert queue.item(review.item_uid).tag == review.tag  # sin Tags del proceso, queda el que tenía
+
+
+def test_un_proceso_puede_cambiar_el_avance_de_cada_item(tmp_path: Path):
+    from rpa_core.agent import status_change_handler
+
+    queue, request_id = loaded_queue(tmp_path / "rpa0001.db", 2)
+    first, second = queue.items(request_id=request_id)
+    for item in (first, second):
+        queue.update_item(item.item_uid, event="X", progress={MANUAL_REVIEW: "EX-S02: revisar", "etapa": "b"})
+    handle = status_change_handler(progress=lambda item, to: {MANUAL_REVIEW: None, "etapa": None}
+                                   if item.item_uid == first.item_uid else {MANUAL_REVIEW: None})
+    assert handle(change("Pendiente", first.item_uid, second.item_uid), queue).status == OK
+    assert "etapa" not in queue.item(first.item_uid).progress
+    assert queue.item(second.item_uid).progress.get("etapa") == "b"
 
 
 def test_un_cambio_de_estado_mal_formado_se_rechaza(tmp_path: Path):
