@@ -255,10 +255,23 @@ def test_un_cambio_de_muchos_items_en_partes_no_pierde_ninguna(room: FakeCentral
     queue = queue_of(outbox)
     request = queue.add_request(source="archivo", source_name="g.xlsx", content_sha256="h7", items=items(5))
     uids = [f"{request.request_id}:{row}" for row in range(1, 6)]
-    changed = queue.update_items(uids, event="PASO", personal=lambda uid: {"Teléfono": f"+56 9 0000 000{uid[-1]}"})
+    changed = queue.update_items(uids, event="PASO", personal=lambda uid: {"Teléfono": f"+56 9 0000 000{uid[-1]}"},
+                                 detail=lambda uid: f"Fila {uid[-1]}")
     assert len(changed) == 5 and room.c_items[uids[4]]["personal"] == {"Teléfono": "+56 9 0000 0005"}
+    assert room.c_history[-1]["detail"] == "Fila 5"
     room.commit_then_fail = 1  # la primera parte llega pero no se sabe: queda en el buzón, y la siguiente la entrega
     with pytest.raises(QueuedWriteError):  # la respuesta de la primera no se conoce: el proceso no sabe cuáles cambió
         queue.update_items(uids, event="FIN", status=COMPLETED)
     assert outbox.pending() == 0 and outbox.rejected() == []
     assert [room.events(uid).count("FIN") for uid in uids] == [1] * 5  # ninguno dos veces
+
+
+def test_un_cambio_pesado_se_parte_por_tamano(outbox: Outbox, room: FakeCentralRoom, monkeypatch: pytest.MonkeyPatch):
+    """El Control Room acepta hasta 5 MB por pedido: los datos completos de muchos ítems van en varias partes."""
+    monkeypatch.setattr(central_queue, "LOAD_BYTES", 3000)
+    queue = queue_of(outbox)
+    request = queue.add_request(source="archivo", source_name="h.xlsx", content_sha256="h8", items=items(4))
+    uids = [f"{request.request_id}:{row}" for row in range(1, 5)]
+    changed = queue.update_items(uids, event="DATOS", full_data=lambda uid: {"texto": "x" * 1000, "uid": uid})
+    assert len(changed) == 4 and len(room.calls_to("queue/items/change")) >= 2
+    assert room.c_items[uids[3]]["full_data"]["uid"] == uids[3]

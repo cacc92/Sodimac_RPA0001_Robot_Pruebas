@@ -144,7 +144,7 @@ class ControlRoomQueue:
                 "content_sha256": content_sha256, "received_at": to_iso(self._clock.now()), "status": status,
                 "detail": detail, "meta": dict(meta or {}), "reject_duplicate": reject_duplicate,
                 "actor": self.actor}
-        parts = _parts([_new_item(item) for item in items])
+        parts = _parts([_new_item(item) for item in items], LOAD_ITEMS)
         if len(parts) <= 1:
             answer = self._write("POST", "queue/requests", {**head, "items": parts[0] if parts else []})
             return self._request(answer["request"])
@@ -248,7 +248,8 @@ class ControlRoomQueue:
             raise ConfigurationError(f"No existe el ítem {item_uid} en la cola {self.queue_name}")
         return current
 
-    def update_items(self, item_uids: Sequence[str], *, event: str, detail: str | None = None,
+    def update_items(self, item_uids: Sequence[str], *, event: str,
+                     detail: str | Callable[[str], str | None] | None = None,
                      status: str | None = None, tag: str | None = None,
                      progress: Mapping[str, Any] | Callable[[str], Mapping[str, Any] | None] | None = None,
                      exception_code: str | None = None, exception_detail: str | None = None,
@@ -258,14 +259,15 @@ class ControlRoomQueue:
                      personal: Mapping[str, str] | Callable[[str], Mapping[str, str] | None] | None = None,
                      full_data: Mapping[str, Any] | Callable[[str], Mapping[str, Any] | None] | None = None,
                      ) -> list[ItemRecord]:
-        """Como ``WorkQueue.update_items``: el mismo cambio a varios ítems, todos o ninguno (de a 1.000). ``progress``,
-        ``personal`` y ``full_data`` pueden ser una función del ``item_uid`` (lo propio de cada ítem). Si una parte
-        queda en el buzón, las que siguen van detrás de ella y al final ``QueuedWriteError``."""
+        """Como ``WorkQueue.update_items``: el mismo cambio a varios ítems, todos o ninguno (de a 1.000 o 4 MB).
+        ``detail``, ``progress``, ``personal`` y ``full_data`` pueden ser una función del ``item_uid`` (lo propio de
+        cada ítem). Si una parte queda en el buzón, las que siguen van detrás de ella y al final
+        ``QueuedWriteError``."""
         def each(value: Any, uid: str) -> Any:
             return value(uid) if callable(value) else value
 
         changes = [
-            _change(uid, event=event, detail=detail, status=status, tag=tag, progress=each(progress, uid),
+            _change(uid, event=event, detail=each(detail, uid), status=status, tag=tag, progress=each(progress, uid),
                     exception_code=exception_code, exception_detail=exception_detail, actor=actor or self.actor,
                     reset_attempts=reset_attempts, observation_code=observation_code,
                     observation_detail=observation_detail, clear_codes=clear_codes, only_statuses=only_statuses,
@@ -273,9 +275,8 @@ class ControlRoomQueue:
             for uid in dict.fromkeys(item_uids)]
         changed: list[ItemRecord] = []
         writes = _Writes(self._write)
-        for start in range(0, len(changes), CHANGES_MAX):
-            answer = writes.send("POST", "queue/items/change",
-                                 {"run_id": self.run_id, "changes": changes[start:start + CHANGES_MAX]})
+        for part in _parts(changes, CHANGES_MAX):
+            answer = writes.send("POST", "queue/items/change", {"run_id": self.run_id, "changes": part})
             changed.extend(self._item(row) for row in (answer or {}).get("items") or [])
         if writes.queued is not None:
             raise writes.queued
@@ -354,14 +355,15 @@ def _change(item_uid: str, **fields: Any) -> dict[str, Any]:
     return change
 
 
-def _parts(items: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    """Los ítems en partes de hasta ``LOAD_ITEMS`` y ``LOAD_BYTES`` (una sola si caben)."""
+def _parts(rows: list[dict[str, Any]], most: int) -> list[list[dict[str, Any]]]:
+    """Los ítems o los cambios en partes de hasta ``most`` y ``LOAD_BYTES`` (una sola si caben): el Control Room acepta
+    hasta 5 MB por pedido."""
     parts: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
     size = 0
-    for item in items:
+    for item in rows:
         weight = len(json.dumps(item, ensure_ascii=False, default=str).encode())
-        if current and (len(current) >= LOAD_ITEMS or size + weight > LOAD_BYTES):
+        if current and (len(current) >= most or size + weight > LOAD_BYTES):
             parts.append(current)
             current, size = [], 0
         current.append(item)
