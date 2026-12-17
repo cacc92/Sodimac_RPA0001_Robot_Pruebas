@@ -69,10 +69,10 @@ El robot declara tres tareas en el Control Room:
 | EX-M01 | Cerrado desde el Control Room | — |
 
 Un ítem en revisión manual queda Pendiente, pero el robot no lo vuelve a tomar hasta que alguien le cambie el estado
-desde el Control Room. «Cambiar estado» sigue las reglas generales del contrato del Control Room: a Pendiente (desde
-No Completado, Completado con observaciones o revisión manual, con los intentos en cero), a Completado con
-observaciones (OB-M01, con el motivo) o a No Completado (EX-M01). Es un robot de pruebas: no agrega reglas propias.
-Declara sus intentos (`max_intentos`) y los tres estados en el latido. Una excepción es solo un error del proceso
+desde el Control Room. «Cambiar estado» es del Control Room y lo aplica el agente con sus reglas generales: a
+Pendiente (desde No Completado, Completado con observaciones o revisión manual, con los intentos en cero), a Completado
+con observaciones (OB-M01, con el motivo) o a No Completado (EX-M01). Es un robot de pruebas: no agrega reglas propias,
+solo pone el Tag de cada estado. Declara sus intentos (`max_intentos`) en el latido. Una excepción es solo un error del proceso
 (EX-S01 con los intentos agotados) o una de negocio (EX-N01). Si una ejecución se corta (Ctrl+C, corte de luz), el ítem en curso vuelve a Pendiente y la
 próxima ejecución lo retoma.
 
@@ -157,7 +157,8 @@ próximo comando.
 
 `src\rpa_core` es una copia del framework de RPA00166 (repo `Sodimac_RPA00166_Carga_Promociones_Pangui`) con
 solo lo que usa un robot sin navegador. Las diferencias con el original: sin los comandos `login-gate`, el paso de
-ejecución `trabajo`, el texto del candado de los comandos («el trabajo del robot») y los datos personales de los
-ítems (`personal`, la versión 3 de la cola y la 3 de `control.db`, y los plazos que aplica el agente) y «Cambiar
-estado» (la observación de un ítem Completado en la versión 4 de la cola, `agent/status_change.py` con las reglas
-generales, y `max_attempts` y `status_changes` en el latido), que todavía no están en RPA00166. `src\rpa0001` es el proceso.
+ejecución `trabajo` y el texto del candado de los comandos («el trabajo del robot»), y con los plazos de los datos
+personales que aplica el agente (la versión 3 de `control.db`), que todavía no están en RPA00166. La cola (versión
+4: datos personales y la observación de un ítem Completado) y «Cambiar estado» (`agent/status_change.py`, que el
+agente 1.1.0 registra solo para cualquier proceso con las reglas del Control Room; `max_attempts` en el latido)
+son iguales en los dos. `src\rpa0001` es el proceso.

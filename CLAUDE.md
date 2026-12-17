@@ -35,8 +35,9 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
     No Completado con EX-S01), revisión manual, pausa y ejecuciones cortadas; un ítem con `resultado_previsto`
     termina como dice, sin fallas simuladas.
   - `control_room.py`: lo que informa al Control Room (con sus tareas `cargar`, `trabajar` y `personales`, sus
-    intentos y los estados de «Cambiar estado») y sus comandos (`change_status` con las reglas generales de
-    `rpa_core/agent/status_change.py`; y los de antes: reintentar, cerrar ítem o solicitud).
+    intentos) y sus comandos (`change_status`, «Cambiar estado», es del Control Room: lo aplica el agente con las
+    reglas generales de `rpa_core/agent/status_change.py` y este robot solo pone sus Tags; y los de antes:
+    reintentar, cerrar ítem o solicitud).
   - `cli.py`: `cargar`, `cola`, `procesar`, `ejecutar`, `agente` y `secrets`.
 
 ## Contratos con otros repos
