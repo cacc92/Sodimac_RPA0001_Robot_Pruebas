@@ -5,8 +5,9 @@ cola ficticia (productos, cantidades y precios inventados) y completa sus ítems
 ningún sistema real**: se puede ejecutar en cualquier máquina y a cualquier hora.
 
 Tiene lo mismo que un robot real hecho sobre el framework de RPA00166: cola con solicitudes, ítems y bitácora;
-registro de ejecuciones con su avance; pausa desde el Control Room; los comandos de reintentar y cerrar, y fallas
-simuladas para ver cómo se muestran las excepciones, los reintentos y la revisión manual.
+registro de ejecuciones con su avance; pausa desde el Control Room; «Cambiar estado» de uno o varios ítems (y los
+comandos de antes, reintentar y cerrar), y fallas simuladas para ver cómo se muestran las excepciones, los reintentos
+y la revisión manual.
 
 ## Requisitos
 
@@ -63,12 +64,16 @@ El robot declara tres tareas en el Control Room:
 | Código | Qué pasa | Cómo se resuelve |
 |---|---|---|
 | EX-N01 | Dato inválido: el ítem queda No Completado | No se reintenta (como un error de datos en RPA00166) |
-| EX-S01 | Falla técnica en un intento: el ítem vuelve a Pendiente y se reintenta en la misma ejecución | Si falla `max_intentos` veces (3), queda en revisión manual |
-| EX-S02 | Revisión manual: el robot no puede decidir solo | Reintentar desde el Control Room |
+| EX-S01 | Falla técnica en un intento: el ítem vuelve a Pendiente y se reintenta en la misma ejecución | Si falla `max_intentos` veces (3), queda No Completado con EX-S01; se pasa a Pendiente con «Cambiar estado» |
+| EX-S02 | Revisión manual: el robot no puede decidir solo | «Cambiar estado» desde el Control Room |
 | EX-M01 | Cerrado desde el Control Room | — |
 
-Un ítem en revisión manual queda Pendiente, pero el robot no lo vuelve a tomar hasta que alguien lo reintente
-desde el Control Room. Si una ejecución se corta (Ctrl+C, corte de luz), el ítem en curso vuelve a Pendiente y la
+Un ítem en revisión manual queda Pendiente, pero el robot no lo vuelve a tomar hasta que alguien le cambie el estado
+desde el Control Room. «Cambiar estado» sigue las reglas generales del contrato del Control Room: a Pendiente (desde
+No Completado, Completado con observaciones o revisión manual, con los intentos en cero), a Completado con
+observaciones (OB-M01, con el motivo) o a No Completado (EX-M01). Es un robot de pruebas: no agrega reglas propias.
+Declara sus intentos (`max_intentos`) y los tres estados en el latido. Una excepción es solo un error del proceso
+(EX-S01 con los intentos agotados) o una de negocio (EX-N01). Si una ejecución se corta (Ctrl+C, corte de luz), el ítem en curso vuelve a Pendiente y la
 próxima ejecución lo retoma.
 
 Los ítems de la tarea `personales` no tienen fallas simuladas: traen en el `payload` cómo deben terminar
@@ -128,7 +133,7 @@ próximo comando.
 | Código | Significado |
 |---|---|
 | 0 | Terminó bien (o estaba en pausa) |
-| 3 | Quedaron ítems en revisión manual |
+| 3 | Quedaron ítems en revisión manual o con los intentos agotados (EX-S01) |
 | 5 | Quedaron ítems No Completado (EX-N01): datos inválidos simulados o las excepciones previstas de `personales` |
 | 2 | Configuración inválida |
 | 1 | Error |
@@ -153,5 +158,6 @@ próximo comando.
 `src\rpa_core` es una copia del framework de RPA00166 (repo `Sodimac_RPA00166_Carga_Promociones_Pangui`) con
 solo lo que usa un robot sin navegador. Las diferencias con el original: sin los comandos `login-gate`, el paso de
 ejecución `trabajo`, el texto del candado de los comandos («el trabajo del robot») y los datos personales de los
-ítems (`personal`, la versión 3 de la cola y la 3 de `control.db`, y los plazos que aplica el agente), que todavía no
-están en RPA00166. `src\rpa0001` es el proceso.
+ítems (`personal`, la versión 3 de la cola y la 3 de `control.db`, y los plazos que aplica el agente) y «Cambiar
+estado» (la observación de un ítem Completado en la versión 4 de la cola, `agent/status_change.py` con las reglas
+generales, y `max_attempts` y `status_changes` en el latido), que todavía no están en RPA00166. `src\rpa0001` es el proceso.

@@ -31,10 +31,12 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
   - `settings.py`: `config/dev.toml` y `dev.local.toml` encima (simulación y Control Room).
   - `loader.py`: la solicitud ficticia (`QUEUE_NAME`, productos inventados y el teléfono ficticio de `personal`) y
     la de la tarea `personales` (teléfono, nombre, RUT y correo ficticios, y `resultado_previsto` en el `payload`).
-  - `worker.py`: el trabajo con fallas simuladas (EX-N01, EX-S01, EX-S02), reintentos, revisión manual, pausa y
-    ejecuciones cortadas; un ítem con `resultado_previsto` termina como dice, sin fallas simuladas.
-  - `control_room.py`: lo que informa al Control Room (con sus tareas `cargar`, `trabajar` y `personales`) y sus
-    comandos (reintentar, cerrar ítem o solicitud).
+  - `worker.py`: el trabajo con fallas simuladas (EX-N01, EX-S01, EX-S02), reintentos hasta `max_intentos` (después,
+    No Completado con EX-S01), revisión manual, pausa y ejecuciones cortadas; un ítem con `resultado_previsto`
+    termina como dice, sin fallas simuladas.
+  - `control_room.py`: lo que informa al Control Room (con sus tareas `cargar`, `trabajar` y `personales`, sus
+    intentos y los estados de «Cambiar estado») y sus comandos (`change_status` con las reglas generales de
+    `rpa_core/agent/status_change.py`; y los de antes: reintentar, cerrar ítem o solicitud).
   - `cli.py`: `cargar`, `cola`, `procesar`, `ejecutar`, `agente` y `secrets`.
 
 ## Contratos con otros repos

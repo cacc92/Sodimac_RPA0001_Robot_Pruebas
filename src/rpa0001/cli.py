@@ -68,7 +68,7 @@ REVIEW_TOTAL = "En revisión manual"
 EXIT_LABELS = {
     EXIT_OK: "OK",
     EXIT_BAD_INPUT: "Terminó con ítems No Completado (EX-N01, simulados)",
-    EXIT_EXPCLASS02: "Terminó con ítems en revisión manual (fallas simuladas)",
+    EXIT_EXPCLASS02: "Terminó con ítems en revisión manual o con los intentos agotados (fallas simuladas)",
     EXIT_ERROR: "Terminó con error",
     EXIT_UNEXPECTED: "Error no controlado",
     EXIT_INTERRUPTED: CANCELLED,
@@ -92,7 +92,7 @@ def verdict(code: int, *, open_cases: bool = False) -> str:
 
 
 def work_exit_code(summary: WorkSummary) -> int:
-    if summary.revision:
+    if summary.revision or summary.sistema:
         return EXIT_EXPCLASS02
     return EXIT_BAD_INPUT if summary.negocio else EXIT_OK
 
@@ -378,8 +378,9 @@ def _print_item(item: ItemRecord, result: str) -> None:
 def _print_summary(summary: WorkSummary, code: int) -> None:
     if summary.resumed:
         print(f"Se retomaron {summary.resumed} ítem(s) que quedaron Procesando de una ejecución que se cortó.")
-    print(f"Terminado: {summary.ok} completado(s), {summary.negocio} No Completado (EX-N01), {summary.revision} en "
-          f"revisión manual y {summary.reintentos} reintento(s). {exit_label(code)}.")
+    print(f"Terminado: {summary.ok} completado(s), {summary.negocio} No Completado (EX-N01), {summary.sistema} No "
+          f"Completado por intentos agotados (EX-S01), {summary.revision} en revisión manual y {summary.reintentos}"
+          f" reintento(s). {exit_label(code)}.")
     if summary.stopped_by_pause:
         print("Se detuvo por la pausa pedida desde el Control Room: el resto queda para cuando se reanude.")
 

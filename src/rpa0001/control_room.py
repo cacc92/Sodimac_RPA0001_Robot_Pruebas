@@ -3,10 +3,14 @@
 El agente (``rpa_core.agent``) es genérico; aquí van las piezas de este proceso, con las mismas reglas que
 RPA00166 (contrato ``docs/contrato-agente.md`` del repo del Control Room, «Comandos»):
 
-- ``retry_item``: solo un ítem en revisión manual (EX-S01 con los intentos agotados o EX-S02): vuelve a
-  Pendiente, con los intentos en cero, y el robot lo toma en la próxima ejecución. Un dato inválido (EX-N01)
-  nunca se reintenta.
-- ``close_item`` / ``close_request``: Pendiente o Procesando → No Completado con EX-M01.
+- ``change_status`` («Cambiar estado», el de hoy): uno o varios ítems pasan al estado que elige la persona, con
+  las reglas generales del contrato (``rpa_core.agent.status_change``). Pasar a Pendiente quita la revisión manual
+  y deja los intentos en cero. Es un robot de pruebas: no agrega reglas propias.
+- Los de antes, para un Control Room anterior: ``retry_item``, solo un ítem en revisión manual (EX-S02): vuelve a
+  Pendiente, con los intentos en cero (un dato inválido, EX-N01, nunca se reintenta); ``close_item`` /
+  ``close_request``: Pendiente o Procesando → No Completado con EX-M01.
+- Sus intentos: ``simulacion.max_intentos`` (3 por omisión), los de una falla técnica antes de quedar No
+  Completado; los declara en el latido.
 
 Los manejadores corren con el candado del trabajo tomado y la cola ya respaldada (``CommandExecutor``).
 
@@ -28,14 +32,25 @@ from typing import Any
 from rpa0001 import PROCESS_CODE, PROCESS_NAME
 from rpa0001.loader import QUEUE_NAME, TAG_PENDING
 from rpa0001.settings import Settings
-from rpa0001.worker import EX_CONTROL_ROOM, EX_DATA, EX_REVIEW, EX_TECHNICAL, MANUAL_REVIEW, TAG_EXCEPTION, label
+from rpa0001.worker import (
+    EX_CONTROL_ROOM,
+    EX_DATA,
+    EX_REVIEW,
+    EX_TECHNICAL,
+    MANUAL_REVIEW,
+    TAG_DONE,
+    TAG_EXCEPTION,
+    label,
+)
 from rpa_core.agent import (
+    CHANGE_STATUS,
     CLOSE_ITEM,
     CLOSE_REQUEST,
     NO_CHANGE,
     OK,
     REJECTED,
     RETRY_ITEM,
+    STATUS_TARGETS,
     Agent,
     Command,
     CommandExecutor,
@@ -43,6 +58,7 @@ from rpa_core.agent import (
     Outcome,
     ProcessInfo,
     QueueHandler,
+    status_change_handler,
 )
 from rpa_core.errors import ConfigurationError, RpaError
 from rpa_core.locks import single_instance
@@ -70,7 +86,7 @@ mitad de sus ítems termina Completado y la otra No Completado (EX-N01)."""
 
 TEXTS: dict[str, Any] = {
     "steps": {"carga": "Cargando la cola ficticia", "trabajo": "Trabajando en los ítems ficticios"},
-    "review": "Es un ítem ficticio: reinténtelo para que el robot lo vuelva a tomar, o ciérrelo.",
+    "review": "Es un ítem ficticio: cámbielo a Pendiente para que el robot lo vuelva a tomar, o a No Completado.",
     "retry": {
         EX_TECHNICAL: {"confirm": "Revisé el ítem: la falla técnica simulada se puede reintentar.",
                        "note": "Los intentos vuelven a cero."},
@@ -88,12 +104,15 @@ TEXTS: dict[str, Any] = {
 del contrato: si no, el Control Room ignora todos los textos."""
 
 
-def process_info() -> ProcessInfo:
+def process_info(max_attempts: int = 3) -> ProcessInfo:
+    """Lo que declara en el latido: sus textos, sus intentos (``simulacion.max_intentos``) y que acepta «Cambiar
+    estado» a los tres estados."""
     try:
         version = metadata.version(PACKAGE)
     except metadata.PackageNotFoundError:
         version = "desconocida"
-    return ProcessInfo(code=PROCESS_CODE, name=PROCESS_NAME, queue=QUEUE_NAME, version=version, texts=TEXTS)
+    return ProcessInfo(code=PROCESS_CODE, name=PROCESS_NAME, queue=QUEUE_NAME, version=version, texts=TEXTS,
+                       max_attempts=max_attempts, status_changes=STATUS_TARGETS)
 
 
 def manual_review(item: Mapping[str, Any]) -> str | None:
@@ -202,7 +221,11 @@ def _close(queue: WorkQueue, command: Command, uids: list[str]) -> list[ItemReco
 
 
 def queue_handlers() -> dict[str, QueueHandler]:
-    return {RETRY_ITEM: retry_item, CLOSE_ITEM: close_item, CLOSE_REQUEST: close_request}
+    change_status = status_change_handler(
+        manual_review=manual_review, clear_progress={MANUAL_REVIEW: None},
+        tags={"Pendiente": TAG_PENDING, "Completado con observaciones": TAG_DONE, "No Completado": TAG_EXCEPTION})
+    return {CHANGE_STATUS: change_status, RETRY_ITEM: retry_item, CLOSE_ITEM: close_item,
+            CLOSE_REQUEST: close_request}
 
 
 def build_executor(
@@ -230,7 +253,7 @@ def build_agent(settings: Settings, token: str) -> Agent:
         client,
         QueueReader(settings.queue_db, QUEUE_NAME),
         RunReader(settings.control_db),
-        process_info(),
+        process_info(settings.simulacion.max_intentos),
         manual_review=manual_review,
         interval_s=control.intervalo_s,
         batch=control.lote,

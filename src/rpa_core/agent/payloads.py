@@ -89,6 +89,8 @@ def item_payload(record: ItemRecord, manual_review: ManualReview | None = None) 
         "action": record.action,
         "exception_code": record.exception_code,
         "exception_detail": hide_user_dirs(record.exception_detail),
+        "observation_code": record.observation_code,
+        "observation_detail": hide_user_dirs(record.observation_detail),
         "payload": record.payload,
         "progress": record.progress,
         "attempts": record.attempts,
