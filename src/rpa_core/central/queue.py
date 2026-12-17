@@ -17,6 +17,7 @@ errores (``StaleItemError``, ``DuplicateRequestError``). Además:
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
@@ -27,6 +28,7 @@ from rpa_core.agent.client import ControlRoomAnswerError, ControlRoomClient
 from rpa_core.central.errors import (
     ItemTakenError,
     NotCentralError,
+    QueuedWriteError,
     RobotPausedError,
     RunBusyError,
     RunEndedError,
@@ -49,6 +51,8 @@ CHANGES_MAX = 1000
 LOAD_BYTES = 4 * 1024 * 1024
 """Una carga más grande va en partes (el Control Room acepta hasta 5 MB por pedido)."""
 LOAD_ITEMS = 5000
+_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+"""Un identificador como lo acepta el Control Room (hasta 64 caracteres)."""
 
 
 def raise_answer(error: ControlRoomAnswerError, request: Callable[[dict[str, Any]], RequestRecord] | None = None,
@@ -121,13 +125,21 @@ class ControlRoomQueue:
 
     def add_request(self, *, source: str, source_name: str, content_sha256: str, items: Sequence[NewItem],
                     original_path: str | None = None, status: str = "ENCOLADA", detail: str | None = None,
-                    meta: Mapping[str, Any] | None = None, reject_duplicate: bool = False) -> RequestRecord:
+                    meta: Mapping[str, Any] | None = None, reject_duplicate: bool = False,
+                    request_id: str | None = None) -> RequestRecord:
         """Registra la solicitud con todos sus ítems, como ``WorkQueue.add_request``. ``original_path`` se ignora: las
-        carpetas de la máquina no viajan (el archivo se sube aparte, si el proceso lo necesita en el Control Room)."""
+        carpetas de la máquina no viajan (el archivo se sube aparte, si el proceso lo necesita en el Control Room).
+
+        ``request_id`` lo puede fijar el proceso: así sabe los ``item_uid`` (``<request_id>:<fila>``) aunque el Control
+        Room no responda y la solicitud quede en el buzón (``QueuedWriteError``), y sigue anotando sus ítems. Una carga
+        en partes queda entera en el buzón, en orden."""
         for item in items:
             if item.status not in STATUSES:
                 raise ConfigurationError(f"Estatus de ítem inválido: {item.status!r}")
-        request_id = f"R{uuid.uuid4().hex[:16]}"
+        if request_id is None:
+            request_id = f"R{uuid.uuid4().hex[:16]}"
+        elif not _IDENTIFIER.fullmatch(request_id):
+            raise ConfigurationError(f"Identificador de solicitud inválido: {request_id!r}")
         head = {"request_id": request_id, "source": source, "source_name": source_name,
                 "content_sha256": content_sha256, "received_at": to_iso(self._clock.now()), "status": status,
                 "detail": detail, "meta": dict(meta or {}), "reject_duplicate": reject_duplicate,
@@ -136,11 +148,14 @@ class ControlRoomQueue:
         if len(parts) <= 1:
             answer = self._write("POST", "queue/requests", {**head, "items": parts[0] if parts else []})
             return self._request(answer["request"])
-        self._write("POST", "queue/requests", {**head, "items": parts[0], "loading": True})
+        writes = _Writes(self._write)  # si una parte queda en el buzón, las que siguen van detrás de ella
+        writes.send("POST", "queue/requests", {**head, "items": parts[0], "loading": True})
         for part in parts[1:]:
-            self._write("POST", f"queue/requests/{quote(request_id, safe='')}/items",
+            writes.send("POST", f"queue/requests/{quote(request_id, safe='')}/items",
                         {"items": part, "actor": self.actor})
-        answer = self._write("POST", f"queue/requests/{quote(request_id, safe='')}/confirm")
+        answer = writes.send("POST", f"queue/requests/{quote(request_id, safe='')}/confirm")
+        if answer is None:  # si la confirmación salió, todo lo anterior ya había llegado antes que ella
+            raise writes.queued or QueuedWriteError("La carga quedó en el buzón")
         return self._request(answer["request"])
 
     def request(self, request_id: str) -> RequestRecord | None:
@@ -239,20 +254,31 @@ class ControlRoomQueue:
                      exception_code: str | None = None, exception_detail: str | None = None,
                      actor: str | None = None, only_statuses: Collection[str] | None = None,
                      reset_attempts: bool = False, observation_code: str | None = None,
-                     observation_detail: str | None = None, clear_codes: bool = False) -> list[ItemRecord]:
-        """Como ``WorkQueue.update_items``: el mismo cambio a varios ítems, todos o ninguno (de a 1.000)."""
+                     observation_detail: str | None = None, clear_codes: bool = False,
+                     personal: Mapping[str, str] | Callable[[str], Mapping[str, str] | None] | None = None,
+                     full_data: Mapping[str, Any] | Callable[[str], Mapping[str, Any] | None] | None = None,
+                     ) -> list[ItemRecord]:
+        """Como ``WorkQueue.update_items``: el mismo cambio a varios ítems, todos o ninguno (de a 1.000). ``progress``,
+        ``personal`` y ``full_data`` pueden ser una función del ``item_uid`` (lo propio de cada ítem). Si una parte
+        queda en el buzón, las que siguen van detrás de ella y al final ``QueuedWriteError``."""
+        def each(value: Any, uid: str) -> Any:
+            return value(uid) if callable(value) else value
+
         changes = [
-            _change(uid, event=event, detail=detail, status=status, tag=tag,
-                    progress=progress(uid) if callable(progress) else progress, exception_code=exception_code,
-                    exception_detail=exception_detail, actor=actor or self.actor, reset_attempts=reset_attempts,
-                    observation_code=observation_code, observation_detail=observation_detail,
-                    clear_codes=clear_codes, only_statuses=only_statuses)
+            _change(uid, event=event, detail=detail, status=status, tag=tag, progress=each(progress, uid),
+                    exception_code=exception_code, exception_detail=exception_detail, actor=actor or self.actor,
+                    reset_attempts=reset_attempts, observation_code=observation_code,
+                    observation_detail=observation_detail, clear_codes=clear_codes, only_statuses=only_statuses,
+                    personal=each(personal, uid), full_data=each(full_data, uid))
             for uid in dict.fromkeys(item_uids)]
         changed: list[ItemRecord] = []
+        writes = _Writes(self._write)
         for start in range(0, len(changes), CHANGES_MAX):
-            answer = self._write("POST", "queue/items/change",
+            answer = writes.send("POST", "queue/items/change",
                                  {"run_id": self.run_id, "changes": changes[start:start + CHANGES_MAX]})
-            changed.extend(self._item(row) for row in answer.get("items") or [])
+            changed.extend(self._item(row) for row in (answer or {}).get("items") or [])
+        if writes.queued is not None:
+            raise writes.queued
         return changed
 
     def history(self, item_uid: str) -> list[dict[str, Any]]:
@@ -289,6 +315,23 @@ class ControlRoomQueue:
                           personal=data.get("personal"), personal_cleared_at=data.get("personal_cleared_at"),
                           observation_code=data.get("observation_code"),
                           observation_detail=data.get("observation_detail"), lease=data.get("lease"))
+
+
+class _Writes:
+    """Varias escrituras seguidas de un mismo cambio: si una queda en el buzón, las siguientes igual se anotan (detrás
+    de ella, en orden) y ``queued`` guarda el aviso para el final (las respuestas de lo que salió del buzón no se
+    conocen)."""
+
+    def __init__(self, write: Callable[..., dict[str, Any]]) -> None:
+        self._write = write
+        self.queued: QueuedWriteError | None = None
+
+    def send(self, method: str, resource: str, body: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        try:
+            return self._write(method, resource, body)
+        except QueuedWriteError as error:
+            self.queued = self.queued or error
+            return None
 
 
 def _new_item(item: NewItem) -> dict[str, Any]:

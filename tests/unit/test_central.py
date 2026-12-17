@@ -224,3 +224,41 @@ def test_dos_envios_a_la_vez_no_mandan_el_mismo_lote_dos_veces(room: FakeCentral
         logger.removeHandler(handler)
         handler.close()
     assert [line["msg"] for batch in room.logs.values() for line in batch["lines"]] == ["Una sola vez"]
+
+
+def test_con_el_control_room_caido_una_carga_en_partes_queda_entera_en_el_buzon(outbox: Outbox, room: FakeCentralRoom,
+                                                                                monkeypatch: pytest.MonkeyPatch):
+    """El proceso fija el identificador de la solicitud: sabe sus ítems aunque la carga quede en el buzón."""
+    monkeypatch.setattr(central_queue, "LOAD_ITEMS", 2)
+    queue = queue_of(outbox)
+    room.down = True
+    with pytest.raises(QueuedWriteError):
+        queue.add_request(source="archivo", source_name="e.xlsx", content_sha256="h5", items=items(5),
+                          request_id="Rfijo0001")
+    assert outbox.pending() == 4  # la solicitud, dos partes más y la confirmación
+    with pytest.raises(QueuedWriteError):  # los cambios de sus ítems también esperan, detrás
+        queue.update_items([f"Rfijo0001:{row}" for row in range(1, 6)], event="FIN", status=COMPLETED,
+                           full_data=lambda uid: {"fila": uid.rsplit(":", 1)[1]})
+    room.down = False
+    assert outbox.flush() == 5 and outbox.rejected() == []
+    assert room.c_requests["Rfijo0001"]["loading"] is False
+    assert [room.c_items[f"Rfijo0001:{row}"]["status"] for row in range(1, 6)] == [COMPLETED] * 5
+    assert room.c_items["Rfijo0001:3"]["full_data"] == {"fila": "3"}
+    with pytest.raises(Exception, match="inválido"):
+        queue.add_request(source="archivo", source_name="f.xlsx", content_sha256="h6", items=[], request_id="mal id")
+
+
+def test_un_cambio_de_muchos_items_en_partes_no_pierde_ninguna(room: FakeCentralRoom, tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(central_queue, "CHANGES_MAX", 2)
+    outbox = Outbox(tmp_path / "buzon.db", ControlRoomClient(room.url, TOKEN), retry_delays_s=())
+    queue = queue_of(outbox)
+    request = queue.add_request(source="archivo", source_name="g.xlsx", content_sha256="h7", items=items(5))
+    uids = [f"{request.request_id}:{row}" for row in range(1, 6)]
+    changed = queue.update_items(uids, event="PASO", personal=lambda uid: {"Teléfono": f"+56 9 0000 000{uid[-1]}"})
+    assert len(changed) == 5 and room.c_items[uids[4]]["personal"] == {"Teléfono": "+56 9 0000 0005"}
+    room.commit_then_fail = 1  # la primera parte llega pero no se sabe: queda en el buzón, y la siguiente la entrega
+    with pytest.raises(QueuedWriteError):  # la respuesta de la primera no se conoce: el proceso no sabe cuáles cambió
+        queue.update_items(uids, event="FIN", status=COMPLETED)
+    assert outbox.pending() == 0 and outbox.rejected() == []
+    assert [room.events(uid).count("FIN") for uid in uids] == [1] * 5  # ninguno dos veces
