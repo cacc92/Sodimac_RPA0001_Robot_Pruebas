@@ -101,10 +101,28 @@ quedan No Completado con EX-N01 y el motivo «Excepción prevista por la prueba�
    de escritorio la escribe solo al guardar la conexión.
 
 4. **En el agente de escritorio**: «Agregar robot» con identificador `rpa0001`, el nombre y la carpeta de este
-   repositorio. Lo demás viene por omisión: el comando `python -m rpa0001 agente`, la cola `runtime\rpa0001.db`,
-   el registro `runtime\control.db` y el log `logs\agente.jsonl`.
+   repositorio. Lo demás viene por omisión: el comando `python -m rpa0001 agente` y el log `logs\agente.jsonl`.
 
 Para probar la conexión sin el agente de escritorio: `.venv\Scripts\python -m rpa0001 agente --una-vez`.
+
+## La cola vive en el Control Room
+
+Desde el agente de los robots 2.0.0, la cola, las ejecuciones, la pausa y el registro técnico viven en el Control Room
+(su ADR 0003): `cargar`, `cola`, `ejecutar` y `procesar` hablan con él (`rpa_core.central`), y sin él no se trabaja.
+
+- **El paso es automático.** Al partir, el agente pregunta si la cola ya vive en el Control Room. Si no, con el
+  candado del trabajo tomado manda lo último de su copia y pide que la adopte; después renombra `runtime\rpa0001.db` y
+  `runtime\control.db` a `<nombre>.migrada-AAAAMMDD` y las borra a los 30 días. Con un Control Room anterior (no
+  conoce la cola central), sigue mandando la copia como antes.
+- **Cada ítem se toma con préstamo** (`take_next`): dos ejecuciones nunca reciben el mismo, y si la ejecución muere, el
+  Control Room lo devuelve a Pendiente solo. Una ejecución a la vez, en cualquier máquina.
+- **La pausa es del Control Room**: `ejecutar` no empieza y deja de tomar ítems apenas la ponen.
+- **El buzón** (`runtime\buzon.db`, y `runtime\buzon-agente.db` del agente) guarda lo que el Control Room no recibió
+  (por ejemplo, el resultado de un ítem durante un corte de red) y lo entrega apenas responde, en orden y una sola
+  vez. En operación normal está vacío.
+- **El registro técnico** también llega al Control Room, en lotes de pocos segundos; `logs\` sigue igual.
+- «Cambiar estado» lo aplica el agente contra la cola del Control Room, sin respaldo local: el Control Room es la única
+  copia y un comando repetido no se aplica dos veces.
 
 ## Datos personales
 
@@ -122,11 +140,9 @@ los mismos cuatro datos que RPA0002, todos a todas luces ficticios:
 `personal` es lo único que viaja como dato personal (contrato del agente, «Datos personales»): `payload`, `progress`,
 `meta`, los detalles y la bitácora nunca los llevan.
 
-El agente aplica los plazos que el Control Room entrega en cada latido (por omisión, 90 y 365 días), como máximo una
-vez por hora: a los X días de terminado un ítem borra su `personal` y a los Y días borra cada solicitud cuyos ítems
-terminaron todos, con sus ítems y su bitácora. Los ítems Pendiente y Procesando no se tocan. Los respaldos de los
-comandos del Control Room (`runtime\respaldos\`) también los tienen: los de más de 30 días se borran al aplicar el
-próximo comando.
+Con la cola en el Control Room, los plazos (por omisión, 90 y 365 días) los aplica el Control Room: a los X días de
+terminado un ítem borra su `personal` y a los Y días borra cada solicitud cuyos ítems terminaron todos. Mientras el
+robot manda una copia (un Control Room anterior), los aplica el agente en su base, como antes.
 
 ## Códigos de salida
 
@@ -142,9 +158,9 @@ próximo comando.
 
 ## Dónde quedan las cosas
 
-- `runtime\rpa0001.db`: la cola. `runtime\control.db`: las ejecuciones, la pausa, el diario de comandos y los plazos
-  de los datos personales (los últimos que entregó el Control Room y cuándo se aplicaron).
-  `runtime\respaldos\`: la copia de la cola antes de cada comando del Control Room que la cambia.
+- En el Control Room: la cola, las ejecuciones, la pausa y el registro técnico.
+- `runtime\buzon.db` y `runtime\buzon-agente.db`: lo que el Control Room todavía no recibió (vacíos en operación
+  normal). `runtime\*.migrada-AAAAMMDD`: las bases de antes del paso, por 30 días.
 - `logs\`: un archivo JSONL por comando (`agente.jsonl`, `ejecutar.jsonl`, `procesar.jsonl`).
 - `runtime\`, `logs\` y `config\*.local.toml` no van a git.
 
@@ -160,5 +176,7 @@ solo lo que usa un robot sin navegador. Las diferencias con el original: sin los
 ejecución `trabajo` y el texto del candado de los comandos («el trabajo del robot»), y con los plazos de los datos
 personales que aplica el agente (la versión 3 de `control.db`), que todavía no están en RPA00166. La cola (versión
 4: datos personales y la observación de un ítem Completado) y «Cambiar estado» (`agent/status_change.py`, que el
-agente 1.1.0 registra solo para cualquier proceso con las reglas del Control Room; `max_attempts` en el latido)
-son iguales en los dos. `src\rpa0001` es el proceso.
+agente registra solo para cualquier proceso con las reglas del Control Room; `max_attempts` en el latido) son iguales
+en los dos. `rpa_core/central` (la cola en el Control Room, el buzón, las ejecuciones, el registro técnico y el paso
+de la cola; agente 2.0.0) se escribió aquí y se copia igual a los demás robots. `src\rpa0001` es el proceso. Las
+pruebas usan un Control Room falso con la cola central (`tests/fake_central.py`).

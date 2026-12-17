@@ -13,8 +13,9 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 - **No escribir en el repo de RPA00166** (`../Sodimac_RPA00166_Carga_Promociones_Pangui`) sin un pedido explícito.
   Leerlo sí. `src/rpa_core` es una copia de su framework: si cambia algo genérico aquí, avísele al usuario que
   quizá convenga llevarlo allá, y anote en el README las diferencias con el original.
-- La cola solo la cambian el robot y los comandos del Control Room (`rpa_core/agent/commands.py`: candado,
-  respaldo, una transacción y bitácora con el usuario).
+- La cola vive en el Control Room (agente 2.0.0): la cambian el robot, por la API de la cola central
+  (`rpa_core/central`), y los comandos del Control Room que aplica el agente (`rpa_core/agent/commands.py`: candado,
+  claves fijas por comando y la historia con el usuario). En la máquina solo queda el buzón de envíos.
 - Tokens y claves: nunca en archivos del repo, en logs ni en el chat. Viven en el Administrador de credenciales.
 - Dependencias con versión exacta, publicadas hace al menos 14 días (hoy, las mismas de RPA00166).
 - Git: usar las skills `git-commit` y `git-workflow-and-versioning` de `.claude/skills/`. Commits convencionales en
@@ -29,7 +30,9 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 ## Mapa
 
 - `src/rpa_core/`: framework copiado de RPA00166 (cola SQLite, registro de ejecuciones y pausa en `runs.py`,
-  agente del Control Room en `agent/`, candado, credenciales, configuración y logs). No conoce al proceso:
+  agente del Control Room en `agent/`, candado, credenciales, configuración y logs). `central/` es la cola en el
+  Control Room: `ControlRoomQueue` (las mismas funciones de `WorkQueue`, más `take_next`), el buzón `Outbox`,
+  `CentralRuns`, `ControlRoomLogHandler` y `Adoption` (el paso de la cola, que hace el agente). No conoce al proceso:
   `tests/unit/test_architecture.py` lo revisa.
 - `src/rpa0001/`: el proceso.
   - `settings.py`: `config/dev.toml` y `dev.local.toml` encima (simulación y Control Room).
@@ -51,9 +54,11 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
   de reintentar EX-S01 o EX-S02, qué pasa al cerrar, qué datos de una solicitud mostrar) van en
   `control_room.TEXTS` y los detalles de cada ejecución en `summary.details` (contrato, «Textos del robot»). Un dato
   personal solo viaja en `personal` del ítem, y el agente aplica sus plazos en la cola (contrato, «Datos personales»).
-- Agente de escritorio: el comando `python -m rpa0001 agente`, el token en `RPA0001/ControlRoom`, la cola en
-  `runtime/rpa0001.db`, `runtime/control.db`, `logs/agente.jsonl`, `config/dev.local.toml` (`control_room.url`) y
-  los mensajes que lee su `classify_exit` (por ejemplo, «falta control_room.url» y «Falta el token»).
+- Agente de escritorio: el comando `python -m rpa0001 agente`, el token en `RPA0001/ControlRoom` (también lo leen
+  `ejecutar` y `procesar`: hablan con el Control Room), `logs/agente.jsonl`, `config/dev.local.toml`
+  (`control_room.url`) y los mensajes que lee su `classify_exit` (por ejemplo, «falta control_room.url» y «Falta el
+  token»). Mientras el robot manda una copia (un Control Room anterior), también `runtime/rpa0001.db` y
+  `runtime/control.db`.
 
 ## Comandos
 
