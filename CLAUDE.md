@@ -8,7 +8,8 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 - Responder en español, claro y breve. El equipo viene de Blue Prism: cola, ítem, Tag y excepción son términos
   conocidos.
 - **Nunca conectar este robot a un sistema real.** Su gracia es que se puede ejecutar sin riesgo: los datos son
-  inventados (productos, cantidades, precios y un teléfono ficticio por ítem) y nunca son datos de personas.
+  inventados (productos, cantidades, precios, un teléfono ficticio por ítem y, en la tarea `personales`, también
+  nombre, RUT y correo) y nunca son datos de personas: un dato personal nuevo debe verse ficticio a la primera.
 - **No escribir en el repo de RPA00166** (`../Sodimac_RPA00166_Carga_Promociones_Pangui`) sin un pedido explícito.
   Leerlo sí. `src/rpa_core` es una copia de su framework: si cambia algo genérico aquí, avísele al usuario que
   quizá convenga llevarlo allá, y anote en el README las diferencias con el original.
@@ -28,10 +29,12 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
   `tests/unit/test_architecture.py` lo revisa.
 - `src/rpa0001/`: el proceso.
   - `settings.py`: `config/dev.toml` y `dev.local.toml` encima (simulación y Control Room).
-  - `loader.py`: la solicitud ficticia (`QUEUE_NAME`, productos inventados y el teléfono ficticio de `personal`).
+  - `loader.py`: la solicitud ficticia (`QUEUE_NAME`, productos inventados y el teléfono ficticio de `personal`) y
+    la de la tarea `personales` (teléfono, nombre, RUT y correo ficticios, y `resultado_previsto` en el `payload`).
   - `worker.py`: el trabajo con fallas simuladas (EX-N01, EX-S01, EX-S02), reintentos, revisión manual, pausa y
-    ejecuciones cortadas.
-  - `control_room.py`: lo que informa al Control Room y sus comandos (reintentar, cerrar ítem o solicitud).
+    ejecuciones cortadas; un ítem con `resultado_previsto` termina como dice, sin fallas simuladas.
+  - `control_room.py`: lo que informa al Control Room (con sus tareas `cargar`, `trabajar` y `personales`) y sus
+    comandos (reintentar, cerrar ítem o solicitud).
   - `cli.py`: `cargar`, `cola`, `procesar`, `ejecutar`, `agente` y `secrets`.
 
 ## Contratos con otros repos

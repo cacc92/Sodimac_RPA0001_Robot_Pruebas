@@ -1,7 +1,8 @@
 """Consola de RPA0001: cargar la cola ficticia, trabajarla, mirar la cola y el agente del Control Room.
 
 Códigos de salida (los mismos de RPA00166): 0 bien; 3 quedaron ítems en revisión manual; 5 quedaron ítems No
-Completado por datos inválidos; 1 error; 70 error no controlado; 130 cancelado con Ctrl+C.
+Completado (EX-N01: datos inválidos o, en la tarea «personales», excepciones previstas); 1 error; 70 error no
+controlado; 130 cancelado con Ctrl+C.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from rpa0001 import PROCESS_CODE, PROCESS_NAME, control_room
-from rpa0001.loader import LOADER, QUEUE_NAME, load_fake_request
+from rpa0001.loader import LOADER, QUEUE_NAME, load_fake_request, load_personal_request
 from rpa0001.settings import Settings, SimulationSettings, load
 from rpa0001.worker import (
     DATA,
@@ -29,6 +30,7 @@ from rpa0001.worker import (
     WorkSummary,
     label,
     manual_review_of,
+    planned_of,
     process_items,
     workable,
 )
@@ -65,7 +67,7 @@ REVIEW_TOTAL = "En revisión manual"
 
 EXIT_LABELS = {
     EXIT_OK: "OK",
-    EXIT_BAD_INPUT: "Terminó con ítems No Completado por datos inválidos (simulados)",
+    EXIT_BAD_INPUT: "Terminó con ítems No Completado (EX-N01, simulados)",
     EXIT_EXPCLASS02: "Terminó con ítems en revisión manual (fallas simuladas)",
     EXIT_ERROR: "Terminó con error",
     EXIT_UNEXPECTED: "Error no controlado",
@@ -73,6 +75,9 @@ EXIT_LABELS = {
 }
 RESULT_TEXT = {OK: "Completado", DATA: "No Completado (EX-N01, dato inválido)", REVIEW: "en revisión manual",
                TECHNICAL: "falla técnica (EX-S01): se reintenta"}
+PLANNED_TEXT = "No Completado (EX-N01, excepción prevista)"
+PLANNED_DETAIL = {"label": "Excepciones previstas",
+                  "value": "En la solicitud con datos personales, las filas pares quedan No Completado (EX-N01)"}
 
 
 def exit_label(code: int) -> str:
@@ -239,6 +244,8 @@ def run_summary(queue: WorkQueue, summary: WorkSummary, files: list[dict[str, An
         details.append({"label": "Ítems retomados de una ejecución cortada", "value": str(summary.resumed)})
     if tasks is not None:
         details.insert(0, {"label": "Tareas", "value": ", ".join(control_room.TASKS[task] for task in tasks)})
+        if control_room.TASK_PERSONAL in tasks:
+            details.append(dict(PLANNED_DETAIL))
     return {"files": files, "processed": summary.processed(), "totals": totals, "retries": summary.reintentos,
             "stopped_by_pause": summary.stopped_by_pause, "error": error, "details": details}
 
@@ -291,17 +298,20 @@ def cmd_ejecutar(args: argparse.Namespace) -> int:
     except ValueError as error:
         print(error)
         return EXIT_ERROR
-    load_count = None if args.sin_cargar or not settings.simulacion.cargar_al_ejecutar else (
-        args.items or settings.simulacion.items_por_carga)
+    count = args.items or settings.simulacion.items_por_carga
+    load_count = None if args.sin_cargar or not settings.simulacion.cargar_al_ejecutar else count
+    personal_count = None
     if tasks is not None:  # lo que eligió el Control Room manda sobre la configuración
-        load_count = (args.items or settings.simulacion.items_por_carga) if control_room.TASK_LOAD in tasks else None
-    return _work(args, command="ejecutar", load=load_count, settings=settings, tasks=tasks)
+        load_count = count if control_room.TASK_LOAD in tasks else None
+        personal_count = count if control_room.TASK_PERSONAL in tasks else None
+    return _work(args, command="ejecutar", load=load_count, personal=personal_count, settings=settings, tasks=tasks)
 
 
-def _work(args: argparse.Namespace, *, command: str, load: int | None, settings: Settings | None = None,
-          tasks: tuple[str, ...] | None = None) -> int:
-    """Carga una solicitud ficticia (si ``load``) y trabaja los Pendiente (salvo que las tareas del Control Room no lo
-    pidan), con su registro para el Control Room."""
+def _work(args: argparse.Namespace, *, command: str, load: int | None, personal: int | None = None,
+          settings: Settings | None = None, tasks: tuple[str, ...] | None = None) -> int:
+    """Carga una solicitud ficticia (si ``load``) y una con datos personales (si ``personal``, la tarea
+    «personales»), y trabaja los Pendiente, con su registro para el Control Room. Si el Control Room eligió las tareas
+    y no está «trabajar», solo trabaja la solicitud con datos personales, si la cargó."""
     settings = settings or _settings(args)
     setup_logging(command, log_dir=settings.paths.logs_dir, console=args.verbose)
     simulation = _simulation(settings, args)
@@ -322,11 +332,18 @@ def _work(args: argparse.Namespace, *, command: str, load: int | None, settings:
                 files.append({"name": request.source_name, "result": "Cargada", "request_ref": request.request_ref,
                               "rows": load, "pending": load, "rejected": 0})
                 print(f"Solicitud {request.request_ref} cargada con {load} ítems ficticios.")
+            mine = None
+            if personal:
+                run.step(STEP_LOAD)
+                mine = load_personal_request(WorkQueue(settings.queue_db, QUEUE_NAME, actor=LOADER), personal)
+                files.append({"name": mine.source_name, "result": "Cargada", "request_ref": mine.request_ref,
+                              "rows": personal, "pending": personal, "rejected": 0})
+                print(f"Solicitud {mine.request_ref} cargada con {personal} ítems ficticios con datos personales: "
+                      "las filas impares terminan Completado y las pares No Completado.")
             if tasks is None or control_room.TASK_WORK in tasks:
-                run.step(STEP_WORK, done=0, total=len(workable(queue)))
-                process_items(queue, simulator, pause=lambda: _pause_state(settings),
-                              progress=lambda done, total: run.step(STEP_WORK, done=done, total=total),
-                              on_item=_print_item, limit=args.limite, summary=summary)
+                _work_items(args, settings, run, queue, simulator, summary)
+            elif mine is not None:  # solo «personales»: trabaja su solicitud, nada más de la cola
+                _work_items(args, settings, run, queue, simulator, summary, request_id=mine.request_id)
             else:
                 print("No se trabajan los ítems: el Control Room pidió solo cargar.")
         except KeyboardInterrupt:
@@ -343,14 +360,25 @@ def _work(args: argparse.Namespace, *, command: str, load: int | None, settings:
     return code
 
 
+def _work_items(args: argparse.Namespace, settings: Settings, run: RunLog, queue: WorkQueue, simulator: Simulator,
+                summary: WorkSummary, *, request_id: str | None = None) -> None:
+    """Trabaja los Pendiente de toda la cola o de la solicitud ``request_id`` y anota el avance para el Control
+    Room."""
+    run.step(STEP_WORK, done=0, total=len(workable(queue, request_id)))
+    process_items(queue, simulator, pause=lambda: _pause_state(settings),
+                  progress=lambda done, total: run.step(STEP_WORK, done=done, total=total),
+                  on_item=_print_item, limit=args.limite, summary=summary, request_id=request_id)
+
+
 def _print_item(item: ItemRecord, result: str) -> None:
-    print(f"  {label(item)}: {RESULT_TEXT[result]}")
+    text = PLANNED_TEXT if result == DATA and planned_of(item) == DATA else RESULT_TEXT[result]
+    print(f"  {label(item)}: {text}")
 
 
 def _print_summary(summary: WorkSummary, code: int) -> None:
     if summary.resumed:
         print(f"Se retomaron {summary.resumed} ítem(s) que quedaron Procesando de una ejecución que se cortó.")
-    print(f"Terminado: {summary.ok} completado(s), {summary.negocio} con dato inválido, {summary.revision} en "
+    print(f"Terminado: {summary.ok} completado(s), {summary.negocio} No Completado (EX-N01), {summary.revision} en "
           f"revisión manual y {summary.reintentos} reintento(s). {exit_label(code)}.")
     if summary.stopped_by_pause:
         print("Se detuvo por la pausa pedida desde el Control Room: el resto queda para cuando se reanude.")

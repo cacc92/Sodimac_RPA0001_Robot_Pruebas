@@ -6,8 +6,11 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from rpa0001.cli import main
+from rpa0001 import control_room
+from rpa0001.cli import PLANNED_DETAIL, main
+from rpa0001.loader import QUEUE_NAME, RUT
 from rpa0001.settings import load
+from rpa_core.queue import COMPLETED, EXCEPTION, PENDING, WorkQueue
 from rpa_core.runs import ControlState, RunReader, RunRegistry
 from tests.rpa0001_support import write_config
 
@@ -62,6 +65,42 @@ def test_las_tareas_del_control_room_eligen_cargar_trabajar_o_las_dos(tmp_path: 
     assert run(config, "ejecutar") == 1
     assert "La tarea «borrar_todo» no existe en este robot" in capsys.readouterr().out
     assert len(runs_of(config)) == 3  # no trabajó ni registró otra ejecución
+
+
+def test_la_tarea_personales_deja_la_mitad_completado_y_la_otra_en_excepcion(tmp_path: Path, capsys,
+                                                                             monkeypatch):
+    config = write_config(tmp_path)
+    assert run(config, "cargar", "--items", "2") == 0  # otra solicitud: esta tarea no la toca
+    monkeypatch.setenv("RPA_TAREAS", "personales")
+    assert run(config, "ejecutar", "--items", "4", "--sistema", "100") == 5  # quedaron ítems No Completado
+    out = capsys.readouterr().out
+    assert "4 ítems ficticios con datos personales" in out and "No Completado (EX-N01, excepción prevista)" in out
+    (record,) = runs_of(config)
+    assert (record["exit_code"], record["verdict"]) == (5, "con observaciones")
+    summary = record["summary"]
+    assert summary["files"][0]["name"] == "Cola ficticia con datos personales de 4 ítems"
+    assert summary["totals"] == {"Completado": 2, "No Completado": 2} and summary["retries"] == 0
+    assert summary["processed"] == {"total": 4, "ok": 2, "negocio": 2, "sistema": 0}
+    assert summary["details"][0] == {"label": "Tareas", "value": control_room.TASKS["personales"]}
+    assert summary["details"][-1] == PLANNED_DETAIL
+    queue = WorkQueue(load("dev", config).queue_db, QUEUE_NAME)
+    mine, other = queue.requests()
+    assert [item.status for item in queue.items(request_id=other.request_id)] == [PENDING, PENDING]
+    items = queue.items(request_id=mine.request_id)
+    assert [item.status for item in items] == [COMPLETED, EXCEPTION, COMPLETED, EXCEPTION]
+    assert all(item.personal and item.personal[RUT].startswith("00.000.") for item in items)
+
+
+def test_la_tarea_personales_con_cargar_y_trabajar_trabaja_toda_la_cola(tmp_path: Path, monkeypatch):
+    config = write_config(tmp_path)
+    monkeypatch.setenv("RPA_TAREAS", "personales,trabajar,cargar")
+    assert run(config, "ejecutar", "--items", "2") == 5
+    (record,) = runs_of(config)
+    summary = record["summary"]
+    assert [file["name"] for file in summary["files"]] == ["Cola ficticia de 2 ítems",
+                                                          "Cola ficticia con datos personales de 2 ítems"]
+    assert summary["totals"] == {"Completado": 3, "No Completado": 1}
+    assert summary["details"][0]["value"] == ", ".join(control_room.TASKS.values())  # en el orden del catálogo
 
 
 def test_las_fallas_cambian_el_codigo_de_salida_y_el_veredicto(tmp_path: Path):

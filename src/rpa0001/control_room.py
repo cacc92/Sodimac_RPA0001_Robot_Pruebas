@@ -10,7 +10,8 @@ RPA00166 (contrato ``docs/contrato-agente.md`` del repo del Control Room, «Coma
 
 Los manejadores corren con el candado del trabajo tomado y la cola ya respaldada (``CommandExecutor``).
 
-Los plazos de los datos personales (el teléfono ficticio de cada ítem) los aplica el agente con el ``ControlState``
+Los plazos de los datos personales (el teléfono ficticio de cada ítem y, en los de la tarea «personales», también el
+nombre, el RUT y el correo) los aplica el agente con el ``ControlState``
 del ejecutor. Fuera de la cola, este robot solo los tiene en los respaldos de los comandos (los de más de 30 días
 los borra el ejecutor al aplicar el próximo comando): no le pasa un gancho de limpieza.
 """
@@ -60,10 +61,12 @@ EVENT_CLOSED = "CERRADO_CONTROL_ROOM"
 OPEN = (PENDING, WORKING)
 
 
-TASK_LOAD, TASK_WORK = "cargar", "trabajar"
-TASKS = {TASK_LOAD: "Cargar una solicitud ficticia", TASK_WORK: "Trabajar los ítems pendientes"}
-"""Las tareas que elige el Control Room en «Ejecutar ahora» y en el calendario (llegan en ``RPA_TAREAS``). Las dos
-juntas son lo de siempre."""
+TASK_LOAD, TASK_WORK, TASK_PERSONAL = "cargar", "trabajar", "personales"
+TASKS = {TASK_LOAD: "Cargar una solicitud ficticia", TASK_WORK: "Trabajar los ítems pendientes",
+         TASK_PERSONAL: "Cargar con datos personales: mitad Completado, mitad en excepción"}
+"""Las tareas que elige el Control Room en «Ejecutar ahora» y en el calendario (llegan en ``RPA_TAREAS``). Cargar y
+trabajar juntas son lo de siempre. «personales» carga una solicitud con datos personales ficticios y la trabaja: la
+mitad de sus ítems termina Completado y la otra No Completado (EX-N01)."""
 
 TEXTS: dict[str, Any] = {
     "steps": {"carga": "Cargando la cola ficticia", "trabajo": "Trabajando en los ítems ficticios"},
