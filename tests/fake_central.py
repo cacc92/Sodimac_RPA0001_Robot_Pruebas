@@ -7,6 +7,12 @@ a la vez; la pausa del Control Room; las claves de escritura (``Idempotency-Key`
 
 Para simular caídas: ``down = True`` responde 503 a todo; ``commit_then_fail`` aplica la escritura siguiente y responde
 503 (el robot no sabe si llegó); ``end_run`` da por terminada una ejecución como si se hubiera callado.
+
+Archivos (``PUT /files``, ``GET /files?request_id=…``, ``GET /files/{id}``) como el Control Room: el mismo nombre y
+clase en la solicitud reemplaza al anterior y un archivo de una solicitud que no existe responde 404 (``uploads`` anota
+cada subida). En RPA00166 se suma listar los archivos de una solicitud, que bajar uno también responda 503 con ``down``
+y que al pasar la cola las solicitudes de la copia queden en la cola central (como en el Control Room, donde la copia
+pasa a ser la cola).
 """
 
 from __future__ import annotations
@@ -44,6 +50,8 @@ class FakeCentralRoom(FakeControlRoom):
         self.ended: set[str] = set()
         self.logs: dict[str, dict[str, Any]] = {}
         self.files: dict[str, dict[str, Any]] = {}
+        self.uploads: list[tuple[str | None, str | None, str | None]] = []
+        """Cada archivo recibido (``request_id``, ``kind``, ``name``), en orden, aunque reemplace a otro."""
         self.writes: dict[str, tuple[int, dict[str, Any]]] = {}
         self.adopted: list[dict[str, Any]] = []
         self._ids = 0
@@ -103,6 +111,13 @@ class FakeCentralRoom(FakeControlRoom):
                 return _error(409, "copia_incompleta", queue_hist_id=self.queue_hist_id)
             self.adopted.append(body)
             self.central = True
+            for request_id, copied in self.requests.items():  # la copia pasa a ser la cola (sus solicitudes)
+                self.c_requests.setdefault(request_id, {
+                    "request_id": request_id, "request_ref": copied.get("request_ref"),
+                    "source": copied.get("source"), "source_name": copied.get("source_name"),
+                    "content_sha256": copied.get("content_sha256"), "received_at": copied.get("received_at"),
+                    "status": copied.get("status"), "detail": copied.get("detail"), "meta": copied.get("meta") or {},
+                    "loading": False})
             return 200, {"central": True}
         if not self.central and (resource.startswith("queue/") or resource.startswith("runs/")):
             return _error(409, "cola_en_el_robot")
@@ -191,6 +206,10 @@ class FakeCentralRoom(FakeControlRoom):
         if resource == "logs":
             self.logs.setdefault(body["batch_id"], body)
             return 200, {"stored": True}
+        if resource == "files" and method == "GET":
+            found = [{key: value for key, value in stored.items() if key != "content"} for stored in self.files.values()
+                     if (stored["request_id"], stored["run_id"]) == (q("request_id"), q("run_id"))]
+            return 200, {"files": found}
         return _error(404, "no_existe")
 
     # --- reglas de la cola -----------------------------------------------------------------------------------
@@ -341,6 +360,9 @@ class FakeCentralRoom(FakeControlRoom):
         with self._lock:
             def q(name: str) -> str | None:
                 return (query.get(name) or [None])[0]
+            if q("request_id") is not None and q("request_id") not in self.c_requests:
+                return _error(404, "no_existe", "No existe esa solicitud o ejecución en la cola del robot")
+            self.uploads.append((q("request_id"), q("kind"), q("name")))
             for stored in self.files.values():
                 if (stored["request_id"], stored["run_id"], stored["kind"], stored["name"]) == (
                         q("request_id"), q("run_id"), q("kind"), q("name")):
@@ -371,6 +393,9 @@ def _central_handler(room: FakeCentralRoom) -> type[BaseHTTPRequestHandler]:
                 self._reply(*room.put_file(query, raw))
                 return
             if method == "GET" and resource.startswith("files/"):
+                if room.down:
+                    self._reply(503, {"error": "caido"})
+                    return
                 stored = room.files.get(resource[len("files/"):])
                 if stored is None:
                     self._reply(404, {"error": "no_existe"})
