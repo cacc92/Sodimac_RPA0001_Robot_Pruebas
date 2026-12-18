@@ -120,7 +120,10 @@ Desde el agente de los robots 2.0.0, la cola, las ejecuciones, la pausa y el reg
 - **El buzón** (`runtime\buzon.db`, y `runtime\buzon-agente.db` del agente) guarda lo que el Control Room no recibió
   (por ejemplo, el resultado de un ítem durante un corte de red) y lo entrega apenas responde, en orden y una sola
   vez. En operación normal está vacío.
-- **El registro técnico** también llega al Control Room, en lotes de pocos segundos; `logs\` sigue igual.
+- **El registro técnico** también llega al Control Room, en lotes de pocos segundos; `logs\` sigue igual. Desde el agente
+  2.1.0, lo que la ejecución muestra en la consola (cada solicitud cargada, el resultado de cada ítem, el resumen
+  final) también va a su registro, línea por línea y sin secretos, con el logger `consola`: en la pestaña «Registro» de
+  la ejecución se ve qué hizo en cada paso.
 - «Cambiar estado» lo aplica el agente contra la cola del Control Room, sin respaldo local: el Control Room es la única
   copia y un comando repetido no se aplica dos veces.
 

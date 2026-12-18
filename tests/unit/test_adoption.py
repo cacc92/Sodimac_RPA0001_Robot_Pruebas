@@ -74,7 +74,7 @@ def test_el_agente_manda_lo_ultimo_pasa_la_cola_y_deja_la_maquina_sin_bases(room
     sent = len(room.calls_to("queue"))
     agent.cycle()  # desde ahora, solo el latido
     assert len(room.calls_to("queue")) == sent
-    assert room.heartbeats[-1]["agent"]["version"] == "2.0.0"
+    assert room.heartbeats[-1]["agent"]["version"] == "2.1.0"
 
 
 def test_con_un_control_room_anterior_sigue_con_la_copia(runtime: Path):

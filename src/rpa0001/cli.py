@@ -384,9 +384,9 @@ def _work_with(args: argparse.Namespace, center: control_room.Center, *, command
         code = work_exit_code(summary)
         log.info("Ejecución %s terminada: %s", run.run_id, exit_label(code))
         run.finish(code, run_summary(queue, summary, files, simulation, tasks=tasks))
+        _print_summary(summary, code)  # también en el registro de la ejecución, como todo lo que muestra
     finally:
         center.log_handler.set_run(None)
-    _print_summary(summary, code)
     return code
 
 

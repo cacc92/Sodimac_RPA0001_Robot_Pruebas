@@ -289,3 +289,40 @@ def test_tomar_entre_los_items_que_elige_el_proceso(outbox: Outbox, room: FakeCe
     assert queue.take_next(item_uids=[third], skip_manual_review=False) is None  # ya está tomado
     assert [item.key for item in queue.items(key="K2")] == ["K2"]
     runs.finish(exit_code=0, exit_label="OK", verdict="OK", summary={})
+
+
+def test_lo_que_la_ejecucion_escribe_en_la_consola_llega_a_su_registro(room: FakeCentralRoom,
+                                                                       capsys: pytest.CaptureFixture[str]):
+    """El paso a paso que el proceso muestra con print también queda en el Control Room, sin secretos."""
+    from rpa_core.logs import register_secret
+
+    handler = ControlRoomLogHandler(ControlRoomClient(room.url, TOKEN), "ejecutar", every_s=3600)
+    register_secret("clave-de-prueba-123")
+    print("antes de la ejecución")  # sin ejecución, la consola no va al registro
+    handler.set_run("corrida-1")
+    print("Solicitud R-20261218-0001 cargada con 3 ítems")
+    print("  fila 1: Completado\n  fila 2: No Completado (EX-N01)")
+    print("token clave-de-prueba-123", end="")  # a medio escribir: entra al terminar
+    handler.set_run(None)
+    print("después")
+    handler.close()
+    assert capsys.readouterr().out.splitlines()[1] == "Solicitud R-20261218-0001 cargada con 3 ítems"  # igual que antes
+    lines = [line for batch in room.logs.values() for line in batch["lines"]]
+    console = [line["msg"] for line in lines if line["logger"] == "consola"]
+    assert console == ["Solicitud R-20261218-0001 cargada con 3 ítems", "  fila 1: Completado",
+                       "  fila 2: No Completado (EX-N01)", "token ***"]
+    assert {batch["run_id"] for batch in room.logs.values()} == {"corrida-1"}
+    assert all(line["level"] == "INFO" for line in lines)
+
+
+def test_sin_consola_las_lineas_igual_van_al_registro(room: FakeCentralRoom, monkeypatch: pytest.MonkeyPatch):
+    import sys
+
+    monkeypatch.setattr(sys, "stdout", None)  # pythonw: sin consola
+    handler = ControlRoomLogHandler(ControlRoomClient(room.url, TOKEN), "ejecutar", every_s=3600)
+    handler.set_run("corrida-2")
+    print("trabajando")
+    handler.set_run(None)
+    handler.close()
+    assert sys.stdout is None
+    assert [line["msg"] for batch in room.logs.values() for line in batch["lines"]] == ["trabajando"]
