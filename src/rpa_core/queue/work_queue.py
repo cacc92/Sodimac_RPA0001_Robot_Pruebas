@@ -147,6 +147,9 @@ class NewItem:
     personal: Mapping[str, str] | None = None
     """Datos personales del ítem, por ejemplo ``{"Teléfono": "+56 9 …"}``: el único lugar donde van (nunca en
     ``payload``). Hasta 20 pares; el nombre es un texto de 1 a 80 caracteres y el valor, uno de hasta 300."""
+    full_data: Mapping[str, Any] | None = None
+    """Con la cola en el Control Room: los datos completos del ítem (hasta 64 KB), por ejemplo las filas de la base de
+    donde salió. Son datos personales: el Control Room los muestra solo con permiso. La cola local los ignora."""
 
     def __post_init__(self) -> None:
         _check_personal(self.personal)
@@ -192,6 +195,8 @@ class ItemRecord:
     observation_code: str | None = None
     """Solo en un Completado: queda algo que una persona tiene que completar («Completado con observaciones»)."""
     observation_detail: str | None = None
+    lease: dict[str, Any] | None = None
+    """Con la cola en el Control Room: la ejecución que lo tiene tomado (``run_id``, ``host`` y hasta cuándo)."""
 
 
 @dataclass(frozen=True)
@@ -330,7 +335,8 @@ class WorkQueue:
         )
         return [_request(row) for row in rows]
 
-    def items(self, *, request_id: str | None = None, status: str | None = None) -> list[ItemRecord]:
+    def items(self, *, request_id: str | None = None, status: str | None = None,
+              key: str | None = None) -> list[ItemRecord]:
         sql = "SELECT * FROM queue_item WHERE queue = ?"
         params: list[Any] = [self.queue_name]
         if request_id is not None:
@@ -339,6 +345,9 @@ class WorkQueue:
         if status is not None:
             sql += " AND status = ?"
             params.append(status)
+        if key is not None:
+            sql += " AND item_key = ?"
+            params.append(key)
         return [_item(row) for row in self._query(sql + " ORDER BY item_id", tuple(params))]
 
     def item(self, item_uid: str) -> ItemRecord | None:
@@ -377,8 +386,12 @@ class WorkQueue:
         observation_code: str | None = None,
         observation_detail: str | None = None,
         clear_codes: bool = False,
+        durable: bool = True,
     ) -> ItemRecord:
         """Actualiza el ítem y anota el evento en su bitácora, todo en una sola transacción.
+
+        ``durable`` es de la cola del Control Room (``ControlRoomQueue``: ``False`` para una marca antes de un clic
+        irreversible); aquí cada cambio se escribe en el momento y no cambia nada.
 
         ``progress`` se combina con el avance que ya tenía (las claves con ``None`` se borran). Al
         pasar a Completado o No Completado se registra el término. Con ``expect_progress``, solo

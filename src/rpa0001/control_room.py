@@ -59,6 +59,7 @@ from rpa_core.agent import (
     QueueHandler,
     status_change_handler,
 )
+from rpa_core.central import Adoption, CentralRuns, ControlRoomLogHandler, ControlRoomQueue, Outbox
 from rpa_core.errors import ConfigurationError, RpaError
 from rpa_core.locks import single_instance
 from rpa_core.logs import register_secret
@@ -229,9 +230,11 @@ def queue_handlers() -> dict[str, QueueHandler]:
 def build_executor(
     settings: Settings, *, lock: Callable[..., AbstractContextManager[None]] = single_instance
 ) -> CommandExecutor:
-    """El ejecutor de comandos: pausa en control.db y cambios a la cola con candado, respaldo y una transacción."""
+    """El ejecutor de comandos: pausa en control.db y cambios a la cola con candado, respaldo y una transacción. Con la
+    cola en el Control Room, el agente le quita control.db (no se vuelve a crear) y le da la cola del Control Room."""
     return CommandExecutor(
-        ControlState(settings.control_db),
+        # control.db solo mientras el robot tiene su cola local (la copia); después del paso no se vuelve a crear
+        ControlState(settings.control_db) if settings.control_db.is_file() or settings.queue_db.is_file() else None,
         queue_db=settings.queue_db,
         queue_name=QUEUE_NAME,
         lock_path=settings.worker_lock,
@@ -241,13 +244,29 @@ def build_executor(
     )
 
 
-def build_agent(settings: Settings, token: str) -> Agent:
+def client_for(settings: Settings, token: str) -> ControlRoomClient:
     control = settings.control_room
     if not control.url:
-        raise ConfigurationError("Falta control_room.url: el agente del Control Room está desactivado")
-    client = ControlRoomClient(control.url, token, timeout_s=control.timeout_s, tls_verify=control.tls_verify,
-                               ca_bundle=control.ca_bundle)
-    return Agent(
+        raise ConfigurationError("Falta control_room.url: el robot no tiene a qué Control Room hablarle")
+    return ControlRoomClient(control.url, token, timeout_s=control.timeout_s, tls_verify=control.tls_verify,
+                             ca_bundle=control.ca_bundle)
+
+
+def queue_for_commands(client: ControlRoomClient, outbox: Outbox) -> Callable[[str, str], ControlRoomQueue]:
+    """La cola del Control Room para aplicar un comando, con claves fijas sacadas de su ``command_id``."""
+    def make(actor: str, command_id: str) -> ControlRoomQueue:
+        queue = ControlRoomQueue(client, QUEUE_NAME, outbox=outbox, actor=actor)
+        queue.key_seed = command_id
+        return queue
+    return make
+
+
+def build_agent(settings: Settings, token: str) -> Agent:
+    """El agente 2.0: pasa la cola al Control Room la primera vez y desde ahí solo manda el latido y aplica los
+    comandos (mientras el Control Room no conozca la cola central, manda la copia como antes)."""
+    control = settings.control_room
+    client = client_for(settings, token)
+    agent = Agent(
         client,
         QueueReader(settings.queue_db, QUEUE_NAME),
         RunReader(settings.control_db),
@@ -256,4 +275,28 @@ def build_agent(settings: Settings, token: str) -> Agent:
         interval_s=control.intervalo_s,
         batch=control.lote,
         executor=build_executor(settings),
+        central_queue=queue_for_commands(client, Outbox(settings.paths.runtime_dir / "buzon-agente.db", client)),
     )
+    agent.adoption = Adoption(client=client, queue_db=settings.queue_db, queue_name=QUEUE_NAME,
+                              control_db=settings.control_db, lock_path=settings.worker_lock,
+                              sync=agent.copy_cycle)
+    return agent
+
+
+class Center:
+    """Lo que necesita una ejecución con la cola en el Control Room: el cliente, el buzón, las ejecuciones y el
+    registro técnico que se manda al Control Room."""
+
+    def __init__(self, settings: Settings, token: str, component: str) -> None:
+        self.client = client_for(settings, token)
+        self.outbox = Outbox(settings.paths.runtime_dir / "buzon.db", self.client)
+        self.runs = CentralRuns(self.outbox)
+        self.log_handler = ControlRoomLogHandler(self.client, component)
+        logging.getLogger().addHandler(self.log_handler)
+
+    def queue(self, actor: str, run_id: str | None = None) -> ControlRoomQueue:
+        return ControlRoomQueue(self.client, QUEUE_NAME, outbox=self.outbox, actor=actor, run_id=run_id)
+
+    def close(self) -> None:
+        logging.getLogger().removeHandler(self.log_handler)
+        self.log_handler.close()

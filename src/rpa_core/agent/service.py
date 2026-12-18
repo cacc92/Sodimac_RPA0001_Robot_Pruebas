@@ -39,7 +39,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rpa_core.agent.client import (
     MAX_WAIT_S,
@@ -53,15 +53,19 @@ from rpa_core.agent.client import (
 from rpa_core.agent.commands import CommandExecutor
 from rpa_core.agent.payloads import ManualReview, digest, hide_user_dirs, history_payload, item_payload, request_payload
 from rpa_core.agent.status_change import CHANGE_STATUS, status_change_handler
+from rpa_core.locks import AlreadyRunningError
 from rpa_core.logs import mask
 from rpa_core.queue.reader import QueueNotFoundError, QueueReader
 from rpa_core.queue.work_queue import RetentionResult, WorkQueue
 from rpa_core.runs import ControlState, RunReader
 from rpa_core.timeutil import Clock, SystemClock, from_iso, to_iso
 
+if TYPE_CHECKING:  # el paso de la cola usa el cliente del agente: importarlo aquí sería circular
+    from rpa_core.central.adopt import Adoption
+
 log = logging.getLogger(__name__)
 
-AGENT_VERSION = "1.1.0"
+AGENT_VERSION = "2.0.0"
 AUTH_RETRY_S = 300
 """Con 401/403 el agente reintenta cada 5 min: alguien debe corregir la credencial o reactivar el robot."""
 MAX_BACKOFF_S = 300
@@ -114,8 +118,12 @@ class CycleResult:
     runs_updated_at: str = ""
     retention: RetentionResult | None = None
     """Lo que hicieron los plazos de los datos personales en la cola (``None`` si en este ciclo no se aplicaron)."""
+    central: bool = False
+    """La cola vive en el Control Room: el ciclo es solo el latido."""
 
     def summary(self) -> str:
+        if self.central:
+            return "latido enviado; la cola vive en el Control Room"
         if not self.queue_ok:
             return f"latido enviado; la cola no se pudo leer; {self.runs_sent} ejecución(es)"
         return (f"latido enviado; cola: {self.queue_batches} lote(s), {self.history_sent} fila(s) de bitácora, "
@@ -166,6 +174,8 @@ class Agent:
         monotonic: Callable[[], float] | None = None,
         control: ControlState | None = None,
         on_personal_data_retention: PersonalDataHook | None = None,
+        adoption: Adoption | None = None,
+        central_queue: Callable[[str, str], Any] | None = None,
     ) -> None:
         if batch < 1:
             raise ValueError("El lote debe ser de al menos 1 fila")
@@ -203,11 +213,50 @@ class Agent:
         self._retention_at: datetime | None = None
         """La última vez que se aplicaron (o se intentaron aplicar) los plazos en la cola."""
         self._bad_deadlines_logged = False
+        self.adoption = adoption
+        """El paso de la cola al Control Room (agente 2.0): mientras no ocurre, el agente manda la copia como antes."""
+        self.central_queue = central_queue
+        """La cola en el Control Room para aplicar un comando (``actor``, ``command_id``)."""
+        self.central = False
+        """Si la cola ya vive en el Control Room: entonces el ciclo es solo el latido, sin copia ni plazos."""
 
     # --- ciclo ---------------------------------------------------------------------------------------
 
     def cycle(self) -> CycleResult:
-        """Un ciclo completo. Las fallas del Control Room salen como ``ControlRoomError``."""
+        """Un ciclo completo. Las fallas del Control Room salen como ``ControlRoomError``.
+
+        Con un paso pendiente (``adoption``), primero intenta pasar la cola al Control Room; si ya vive allá, el ciclo
+        es solo el latido. Si no, manda la copia como siempre (``copy_cycle``)."""
+        if not self.central and self.adoption is not None:
+            self._adopt()
+        if self.central:
+            self.client.heartbeat(self._heartbeat({"paused": False, "queue_ok": True}))
+            return CycleResult(central=True)
+        return self.copy_cycle()
+
+    def _adopt(self) -> None:
+        if self.adoption is None:
+            return
+        try:
+            central = self.adoption.run()
+        except AlreadyRunningError:
+            log.info("La cola pasa al Control Room cuando termine la ejecución en curso")
+            return
+        except ControlRoomError as error:
+            log.warning("No se pudo pasar la cola al Control Room (se reintenta): %s", error)
+            return
+        except Exception:
+            log.exception("No se pudo pasar la cola al Control Room (se reintenta)")
+            return
+        if central:
+            self.central = True
+            self.control = None  # los plazos de los datos personales los aplica el Control Room
+            if self.executor is not None:
+                self.executor.control = None
+                self.executor.queue_factory = self.central_queue
+
+    def copy_cycle(self) -> CycleResult:
+        """El ciclo de la copia: latido, plazos, cola y ejecuciones."""
         result = CycleResult()
         state, queue_ok = self._state()
         ack = self.client.heartbeat(self._heartbeat(state))

@@ -112,7 +112,7 @@ class CommandExecutor:
 
     def __init__(
         self,
-        control: ControlState,
+        control: ControlState | None,
         *,
         queue_db: Path,
         queue_name: str,
@@ -132,6 +132,10 @@ class CommandExecutor:
         self.keep_days = keep_days
         self._lock = lock
         self._clock = clock or SystemClock()
+        self.queue_factory: Callable[[str, str], Any] | None = None
+        """Con la cola en el Control Room: la cola para un comando (``actor``, ``command_id``), con claves fijas
+        sacadas del ``command_id``, así un comando que llega de nuevo no se aplica dos veces. Sin base local, sin
+        respaldo y sin diario: el Control Room es la única copia."""
 
     def execute(self, data: Mapping[str, Any]) -> tuple[str | None, Outcome]:
         """Aplica un comando y devuelve su ``command_id`` (``None`` si no trae uno válido) y el resultado."""
@@ -142,7 +146,7 @@ class CommandExecutor:
         except ValueError as error:
             return command_id, Outcome(REJECTED, f"Comando inválido: {error}")
         try:
-            previous = self.control.command_result(command.command_id)
+            previous = self.control.command_result(command.command_id) if self.control is not None else None
         except Exception as error:  # sin el diario no se sabe si ya se aplicó: no se aplica
             log.exception("No se pudo leer el diario de comandos")
             return command.command_id, Outcome(ERROR, _safe(f"No se pudo leer el diario de comandos: {error}"))
@@ -154,7 +158,7 @@ class CommandExecutor:
         except Exception as error:
             log.exception("Error inesperado al aplicar el comando %s (%s)", command.command_id, command.kind)
             outcome = Outcome(ERROR, _safe(f"{type(error).__name__}: {error}"))
-        if outcome.status in FINAL_STATUSES:
+        if outcome.status in FINAL_STATUSES and self.control is not None:
             try:
                 self.control.record_command(command.command_id, command.kind, outcome.status, outcome.detail)
             except Exception:
@@ -174,6 +178,9 @@ class CommandExecutor:
         return self._change_queue(command, handler)
 
     def _pause(self, command: Command) -> Outcome:
+        if self.control is None:
+            return Outcome(NO_CHANGE, "Con la cola en el Control Room, la pausa es del Control Room: no pasa por el"
+                                      " robot")
         if not command.reason:
             return Outcome(REJECTED, "Falta el motivo de la pausa")
         if self.control.set_pause(command.requested_by, command.reason):
@@ -185,12 +192,17 @@ class CommandExecutor:
         return Outcome(NO_CHANGE, f"El robot ya estaba en pausa desde {current.since}, pedida por {current.by}")
 
     def _resume(self, command: Command) -> Outcome:
+        if self.control is None:
+            return Outcome(NO_CHANGE, "Con la cola en el Control Room, la pausa es del Control Room: no pasa por el"
+                                      " robot")
         if self.control.clear_pause():
             return Outcome(OK, f"Pausa quitada por {command.requested_by}: el robot vuelve a trabajar en la próxima "
                                "ejecución")
         return Outcome(NO_CHANGE, "El robot no estaba en pausa")
 
     def _change_queue(self, command: Command, handler: QueueHandler) -> Outcome:
+        if self.queue_factory is not None:
+            return self._change_central(command, handler, self.queue_factory)
         if not self.queue_db.is_file():
             return Outcome(REJECTED, "La cola del robot todavía no existe")
         try:
@@ -207,6 +219,15 @@ class CommandExecutor:
         finally:
             self._prune_backups()
         return outcome
+
+    def _change_central(self, command: Command, handler: QueueHandler,
+                        factory: Callable[[str, str], Any]) -> Outcome:
+        """Con la cola en el Control Room: mismo candado (espera a que termine la ejecución), sin respaldo local."""
+        try:
+            with self._lock(self.lock_path, what="el trabajo del robot"):
+                return handler(command, factory(command.actor, command.command_id))
+        except AlreadyRunningError:
+            return Outcome(WAITING, "El robot está ejecutando (tiene el candado de la carga): se aplica cuando termine")
 
     def _backup(self, command: Command) -> Path:
         """Copia consistente de la cola antes del cambio (API de backup de SQLite)."""

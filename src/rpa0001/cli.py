@@ -35,6 +35,13 @@ from rpa0001.worker import (
     workable,
 )
 from rpa_core.agent import ControlRoomError
+from rpa_core.central import (
+    ControlRoomLogHandler,
+    ControlRoomQueue,
+    NotCentralError,
+    RobotPausedError,
+    RunBusyError,
+)
 from rpa_core.cli import (
     EXIT_BAD_INPUT,
     EXIT_ERROR,
@@ -50,7 +57,7 @@ from rpa_core.errors import ConfigurationError, RpaError
 from rpa_core.locks import single_instance
 from rpa_core.logs import mask, setup_logging
 from rpa_core.queue import ItemRecord, WorkQueue
-from rpa_core.runs import STEP_LOAD, STEP_WORK, ControlState, PauseState, RunRegistry
+from rpa_core.runs import STEP_LOAD, STEP_WORK
 from rpa_core.secrets import WindowsCredentialStore
 from rpa_core.timeutil import from_iso, to_local
 
@@ -164,53 +171,32 @@ def _local(iso_text: str | None) -> str:
 
 # --- Pausa y registro de ejecuciones (Control Room) -----------------------------------------------------
 
-def _pause_state(settings: Settings) -> PauseState | None:
-    """La pausa pedida desde el Control Room, o ``None``. Si no se puede leer, se sigue (con advertencia)."""
-    try:
-        return ControlState(settings.control_db).pause()
-    except Exception as error:
-        log.warning("No se pudo leer la marca de pausa del Control Room: %s", error)
-        return None
-
-
-def _pause_message(pause: PauseState) -> str:
-    reason = f": {pause.reason}" if pause.reason else ""
-    return (f"El robot está en pausa desde el {_local(pause.since)}, pedida por {pause.by} desde el Control "
-            f"Room{reason}.")
+def _pause_message(pause: dict[str, Any]) -> str:
+    """La pausa del Control Room (``since``, ``by`` y ``reason``) dicha para la consola."""
+    reason = f": {pause.get('reason')}" if pause.get("reason") else ""
+    since = f" desde el {_local(pause.get('since'))}" if pause.get("since") else ""
+    by = pause.get("by") or "una persona"
+    return f"El robot está en pausa{since}, pedida por {by} desde el Control Room{reason}."
 
 
 class RunLog:
-    """La ejecución en ``runtime\\control.db``. Una falla del registro nunca detiene el trabajo: se anota en el log.
+    """La ejecución en el Control Room. Empezarla necesita al Control Room (sin él no hay trabajo nuevo); su avance y
+    su cierre nunca detienen el trabajo: el avance se anota en el log si falla y el cierre pasa por el buzón."""
 
-    Se abre con el candado del trabajo tomado: así, una ejecución EN_CURSO que quedó de antes (el proceso murió)
-    se marca INTERRUMPIDA sin riesgo de pisar a una que corre.
-    """
-
-    def __init__(self, settings: Settings, command: str, origin: str) -> None:
-        self._db = settings.control_db
-        self.run_id: str | None = None
-        try:
-            self.run_id = RunRegistry(self._db).start(command, origin).run_id
-        except Exception as error:
-            log.warning("No se pudo registrar el inicio de la ejecución para el Control Room: %s", error)
+    def __init__(self, center: control_room.Center, command: str, origin: str) -> None:
+        self._runs = center.runs
+        self.run_id: str | None = center.runs.start(command, origin)
 
     def step(self, step: str, *, done: int | None = None, total: int | None = None) -> None:
-        if self.run_id is None:
-            return
         try:
-            RunRegistry(self._db).progress(self.run_id, step, done=done, total=total)
+            self._runs.progress(step, done=done, total=total)
         except Exception as error:
             log.warning("No se pudo anotar el avance de la ejecución para el Control Room: %s", error)
 
     def finish(self, code: int, summary: dict[str, Any]) -> None:
-        if self.run_id is None:
-            return
         open_cases = bool(summary.get("totals", {}).get(REVIEW_TOTAL) or summary.get("stopped_by_pause"))
-        try:
-            RunRegistry(self._db).finish(self.run_id, exit_code=code, exit_label=exit_label(code),
-                                         verdict=verdict(code, open_cases=open_cases), summary=summary)
-        except Exception as error:
-            log.warning("No se pudo registrar el fin de la ejecución para el Control Room: %s", error)
+        self._runs.finish(exit_code=code, exit_label=exit_label(code), verdict=verdict(code, open_cases=open_cases),
+                          summary=summary)
 
 
 def requested_tasks() -> tuple[str, ...] | None:
@@ -232,7 +218,10 @@ def run_summary(queue: WorkQueue, summary: WorkSummary, files: list[dict[str, An
     """El resumen que muestra el Control Room: lo trabajado, cómo quedaron los ítems tomados y sus detalles."""
     totals: dict[str, int] = {}
     for uid in summary.touched:
-        item = queue.item(uid)
+        try:
+            item = queue.item(uid)
+        except RpaError:  # el Control Room no responde: el resumen sale sin los totales
+            break
         if item is not None:
             key = REVIEW_TOTAL if manual_review_of(item) else item.status
             totals[key] = totals.get(key, 0) + 1
@@ -252,20 +241,33 @@ def run_summary(queue: WorkQueue, summary: WorkSummary, files: list[dict[str, An
 
 # --- Comandos ------------------------------------------------------------------------------------------
 
+def _center(settings: Settings, component: str) -> control_room.Center:
+    return control_room.Center(settings, control_room.control_room_token(settings), component)
+
+
 def cmd_cargar(args: argparse.Namespace) -> int:
     settings = _settings(args)
     count = args.items or settings.simulacion.items_por_carga
-    request = load_fake_request(WorkQueue(settings.queue_db, QUEUE_NAME, actor=LOADER), count)
-    print(f"Solicitud {request.request_ref} cargada con {count} ítems ficticios en la cola «{QUEUE_NAME}».")
+    center = _center(settings, "cargar")
+    try:
+        request = load_fake_request(center.queue(LOADER), count)
+    finally:
+        center.close()
+    print(f"Solicitud {request.request_ref} cargada con {count} ítems ficticios en la cola «{QUEUE_NAME}» del "
+          "Control Room.")
     return EXIT_OK
 
 
 def cmd_cola(args: argparse.Namespace) -> int:
     settings = _settings(args)
-    if not settings.queue_db.is_file():
-        print("La cola todavía no existe: cárguela con «python -m rpa0001 cargar».")
-        return EXIT_OK
-    queue = WorkQueue(settings.queue_db, QUEUE_NAME)
+    center = _center(settings, "cola")
+    try:
+        return _show_queue(args, center.queue(ROBOT))
+    finally:
+        center.close()
+
+
+def _show_queue(args: argparse.Namespace, queue: Any) -> int:
     if args.solicitud:
         request = queue.request_by_ref(args.solicitud)
         if request is None:
@@ -316,34 +318,59 @@ def _work(args: argparse.Namespace, *, command: str, load: int | None, personal:
     setup_logging(command, log_dir=settings.paths.logs_dir, console=args.verbose)
     simulation = _simulation(settings, args)
     simulator = Simulator(simulation, rng=random.Random())
-    with single_instance(settings.worker_lock, what="el trabajo del robot"):
-        pause = _pause_state(settings)
-        if pause is not None:
-            print(f"{_pause_message(pause)} No se trabaja hasta que se reanude.")
-            return EXIT_OK
-        queue = WorkQueue(settings.queue_db, QUEUE_NAME, actor=ROBOT)
-        run = RunLog(settings, command, _origin(args))
-        summary = WorkSummary()
-        files: list[dict[str, Any]] = []
+    center = _center(settings, command)
+    try:
+        with single_instance(settings.worker_lock, what="el trabajo del robot"):
+            return _work_with(args, center, command=command, load=load, personal=personal, simulation=simulation,
+                              simulator=simulator, tasks=tasks)
+    finally:
+        center.close()
+
+
+def _work_with(args: argparse.Namespace, center: control_room.Center, *, command: str, load: int | None,
+               personal: int | None, simulation: SimulationSettings, simulator: Simulator,
+               tasks: tuple[str, ...] | None) -> int:
+    center.outbox.flush()  # lo que quedó en el buzón sale antes que todo lo nuevo
+    try:
+        run = RunLog(center, command, _origin(args))
+    except RobotPausedError as paused:
+        print(f"{_pause_message(paused.pause)} No se trabaja hasta que se reanude.")
+        return EXIT_OK
+    except RunBusyError as busy:
+        print(f"El robot ya tiene una ejecución en curso en {busy.run.get('host') or 'otra máquina'}: una a la vez.")
+        return EXIT_ERROR
+    except NotCentralError:
+        print("La cola de este robot todavía no pasó al Control Room: la pasa su agente al partir.")
+        return EXIT_ERROR
+    except ControlRoomError as error:
+        print(mask(f"El Control Room no responde: sin él no se trabaja ({error})."))
+        return EXIT_ERROR
+    center.log_handler.set_run(run.run_id)
+    log.info("Ejecución %s en marcha: %s, origen %s", run.run_id, command, _origin(args))
+    queue = center.queue(ROBOT, run.run_id)
+    loader_queue = center.queue(LOADER, run.run_id)
+    summary = WorkSummary()
+    files: list[dict[str, Any]] = []
+    try:
         try:
             if load:
                 run.step(STEP_LOAD)
-                request = load_fake_request(WorkQueue(settings.queue_db, QUEUE_NAME, actor=LOADER), load)
+                request = load_fake_request(loader_queue, load)
                 files.append({"name": request.source_name, "result": "Cargada", "request_ref": request.request_ref,
                               "rows": load, "pending": load, "rejected": 0})
                 print(f"Solicitud {request.request_ref} cargada con {load} ítems ficticios.")
             mine = None
             if personal:
                 run.step(STEP_LOAD)
-                mine = load_personal_request(WorkQueue(settings.queue_db, QUEUE_NAME, actor=LOADER), personal)
+                mine = load_personal_request(loader_queue, personal)
                 files.append({"name": mine.source_name, "result": "Cargada", "request_ref": mine.request_ref,
                               "rows": personal, "pending": personal, "rejected": 0})
                 print(f"Solicitud {mine.request_ref} cargada con {personal} ítems ficticios con datos personales: "
                       "las filas impares terminan Completado y las pares No Completado.")
             if tasks is None or control_room.TASK_WORK in tasks:
-                _work_items(args, settings, run, queue, simulator, summary)
+                _work_items(args, run, queue, simulator, summary)
             elif mine is not None:  # solo «personales»: trabaja su solicitud, nada más de la cola
-                _work_items(args, settings, run, queue, simulator, summary, request_id=mine.request_id)
+                _work_items(args, run, queue, simulator, summary, request_id=mine.request_id)
             else:
                 print("No se trabajan los ítems: el Control Room pidió solo cargar.")
         except KeyboardInterrupt:
@@ -355,18 +382,20 @@ def _work(args: argparse.Namespace, *, command: str, load: int | None, personal:
                                          error=mask(f"{type(error).__name__}: {error}"), tasks=tasks))
             raise
         code = work_exit_code(summary)
+        log.info("Ejecución %s terminada: %s", run.run_id, exit_label(code))
         run.finish(code, run_summary(queue, summary, files, simulation, tasks=tasks))
+    finally:
+        center.log_handler.set_run(None)
     _print_summary(summary, code)
     return code
 
 
-def _work_items(args: argparse.Namespace, settings: Settings, run: RunLog, queue: WorkQueue, simulator: Simulator,
+def _work_items(args: argparse.Namespace, run: RunLog, queue: ControlRoomQueue, simulator: Simulator,
                 summary: WorkSummary, *, request_id: str | None = None) -> None:
-    """Trabaja los Pendiente de toda la cola o de la solicitud ``request_id`` y anota el avance para el Control
-    Room."""
+    """Trabaja los Pendiente de toda la cola o de la solicitud ``request_id`` (cada uno tomado con préstamo del
+    Control Room, que también dice si hay pausa) y anota el avance."""
     run.step(STEP_WORK, done=0, total=len(workable(queue, request_id)))
-    process_items(queue, simulator, pause=lambda: _pause_state(settings),
-                  progress=lambda done, total: run.step(STEP_WORK, done=done, total=total),
+    process_items(queue, simulator, progress=lambda done, total: run.step(STEP_WORK, done=done, total=total),
                   on_item=_print_item, limit=args.limite, summary=summary, request_id=request_id)
 
 
@@ -394,6 +423,7 @@ def cmd_agente(args: argparse.Namespace) -> int:
         return EXIT_OK
     setup_logging("agente", log_dir=settings.paths.logs_dir, console=True)
     agent = control_room.build_agent(settings, control_room.control_room_token(settings))
+    logging.getLogger().addHandler(ControlRoomLogHandler(agent.client, "agente"))  # su registro, también allá
     with single_instance(settings.paths.runtime_dir / "agente.lock", what="el agente del Control Room"):
         if args.una_vez:
             result = agent.cycle()

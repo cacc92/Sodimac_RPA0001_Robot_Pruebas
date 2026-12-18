@@ -44,6 +44,8 @@ def test_solicitud_e_items_en_una_transaccion(tmp_path, clock):
     assert items[0].finished_at is None
     assert items[1].finished_at is not None
     assert queue.counts(request_id=request.request_id)[PENDING] == 1
+    assert [item.row_number for item in queue.items(key="222")] == [3]  # como la cola del Control Room
+    assert queue.update_item(items[0].item_uid, event="PASO", durable=False).item_uid == items[0].item_uid
 
 
 def test_las_referencias_son_correlativas_por_dia(tmp_path, clock):
