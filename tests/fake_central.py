@@ -34,6 +34,16 @@ def _error(status: int, code: str, detail: str = "prueba", **extra: Any) -> tupl
     return status, {"error": code, "detail": detail, **extra}
 
 
+def _typed(kind: str, text: str) -> Any:
+    if kind == "numero":
+        return float(text) if "." in text else int(text)
+    if kind == "si_no":
+        if text not in ("true", "false"):
+            raise ValueError(text)
+        return text == "true"
+    return text
+
+
 class FakeCentralRoom(FakeControlRoom):
     def __init__(self, token: str = TOKEN, *, central: bool = True, supported: bool = True) -> None:
         super().__init__(token)
@@ -54,6 +64,10 @@ class FakeCentralRoom(FakeControlRoom):
         """Cada archivo recibido (``request_id``, ``kind``, ``name``), en orden, aunque reemplace a otro."""
         self.writes: dict[str, tuple[int, dict[str, Any]]] = {}
         self.adopted: list[dict[str, Any]] = []
+        self.variables: dict[str, str] = {}
+        """Los valores que guarda el Control Room falso (como texto, igual que el verdadero), por nombre."""
+        self.declared: list[dict[str, Any]] = []
+        """Cada declaración recibida en ``POST /variables``."""
         self._ids = 0
         self._server.RequestHandlerClass = _central_handler(self)
 
@@ -70,6 +84,31 @@ class FakeCentralRoom(FakeControlRoom):
 
     def events(self, uid: str) -> list[str]:
         return [row["event"] for row in self.c_history if row["item_uid"] == uid]
+
+    # --- las variables (agente 3.0.0) ---------------------------------------------------------------------
+
+    def _variables(self, body: dict[str, Any]) -> tuple[int, Any]:
+        """Como el Control Room: el valor guardado manda; si no hay, el del código; si tampoco, falta."""
+        self.declared.append(body)
+        values: dict[str, Any] = {}
+        sources: dict[str, str] = {}
+        missing: list[str] = []
+        invalid: list[str] = []
+        for name, spec in sorted((body.get("config") or {}).get("variables", {}).items()):
+            text, source = (self.variables[name], "robot") if name in self.variables else (spec.get("default"),
+                                                                                         "por_omision")
+            if text is None:
+                if spec.get("required", True):
+                    missing.append(name)
+                continue
+            try:
+                values[name] = _typed(spec.get("type", "texto"), str(text))
+            except ValueError:
+                invalid.append(name)
+                continue
+            sources[name] = source
+        return 200, {"robot_id": "rpa0001", "variables": values, "sources": sources, "missing": missing,
+                     "invalid": invalid, "server_time": NOW}
 
     # --- despacho ------------------------------------------------------------------------------------------
 
@@ -100,6 +139,8 @@ class FakeCentralRoom(FakeControlRoom):
         def q(name: str) -> str | None:
             return (query.get(name) or [None])[0]
 
+        if resource == "variables" and method == "POST":
+            return self._variables(body)
         if resource == "queue/state":
             if not self.supported:
                 return _error(404, "no_existe")
@@ -406,7 +447,7 @@ def _central_handler(room: FakeCentralRoom) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
                 self.wfile.write(stored["content"])
                 return
-            central = resource.startswith(("queue/", "runs/", "logs", "files"))
+            central = resource.startswith(("queue/", "runs/", "logs", "files")) or resource == "variables"
             if not central:  # la copia de siempre
                 if method == "GET":
                     status, answer, _ = room.handle_get(resource, query, headers)

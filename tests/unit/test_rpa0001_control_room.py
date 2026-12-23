@@ -7,8 +7,6 @@ import random
 import re
 from pathlib import Path
 
-import pytest
-
 from rpa0001 import control_room
 from rpa0001.control_room import (
     close_item,
@@ -19,14 +17,12 @@ from rpa0001.control_room import (
     retry_item,
 )
 from rpa0001.loader import QUEUE_NAME, load_personal_request
-from rpa0001.settings import load
+from rpa0001.settings import DECLARATION
 from rpa0001.worker import DATA, EX_CONTROL_ROOM, MANUAL_REVIEW, REVIEW, TECHNICAL, process_items
 from rpa_core.agent import NO_CHANGE, OK, REJECTED, Command
-from rpa_core.errors import ConfigurationError
 from rpa_core.queue import COMPLETED, EXCEPTION, PENDING, WorkQueue
-from rpa_core.secrets import MemoryCredentialStore
-from tests.fake_control_room import TOKEN, FakeControlRoom
-from tests.rpa0001_support import ScriptedSimulator, loaded_queue, write_config
+from tests.fake_control_room import FakeControlRoom
+from tests.rpa0001_support import ScriptedSimulator, loaded_queue, settings_for
 
 
 def command(kind: str, **target: str) -> Command:
@@ -71,16 +67,19 @@ def test_cerrar_un_item_y_una_solicitud(tmp_path: Path):
     assert {item.status for item in queue.items(request_id=request_id)} == {EXCEPTION}
 
 
-def test_el_token_sale_de_la_variable_o_del_administrador_de_credenciales(tmp_path: Path, monkeypatch):
-    settings = load("dev", write_config(tmp_path))
-    monkeypatch.setenv(control_room.TOKEN_ENV, "token-de-la-variable")
-    assert control_room.control_room_token(settings) == "token-de-la-variable"
-    monkeypatch.delenv(control_room.TOKEN_ENV)
-    store = MemoryCredentialStore()
-    store.set("RPA0001/ControlRoom", "rpa0001", "token-guardado")
-    assert control_room.control_room_token(settings, store_factory=lambda: store) == "token-guardado"
-    with pytest.raises(ConfigurationError, match="Falta el token"):
-        control_room.control_room_token(settings, store_factory=MemoryCredentialStore)
+def test_declara_su_configuracion_sin_valores_y_con_su_origen():
+    """La declaración del latido: sus variables, con el valor del código, y su cuenta ficticia, opcional."""
+    info = process_info()
+    assert info.config is DECLARATION
+    contract = DECLARATION.contract()
+    assert contract["variables"]["ITEMS_POR_CARGA"] == {
+        "type": "numero", "description": "Ítems de cada solicitud ficticia", "required": True, "default": "10",
+        "origin": "toml:config/{entorno}.toml:simulacion.items_por_carga"}
+    assert contract["variables"]["CARGAR_AL_EJECUTAR"]["default"] == "true"
+    assert contract["credentials"] == {"SISTEMA_FICTICIO": {
+        "description": "Cuenta del sistema ficticio: el robot solo comprueba que llega", "with_user": True,
+        "required": False}}
+    assert re.fullmatch(r"[0-9a-f]{64}", DECLARATION.fingerprint())
 
 
 def test_los_textos_del_robot_cumplen_los_largos_del_contrato():
@@ -104,9 +103,9 @@ def test_el_agente_envia_el_telefono_ficticio_y_aplica_los_plazos(tmp_path: Path
     """De punta a punta contra el Control Room falso: el teléfono viaja en ``personal`` y el agente, con el
     ``control.db`` del ejecutor, aplica los plazos que trae el latido."""
     with FakeControlRoom() as room:
-        settings = load("dev", write_config(tmp_path, f'[control_room]\nurl = "{room.url}"\n'))
+        settings = settings_for(tmp_path, room.url)
         _queue, request_id = loaded_queue(settings.queue_db, 2)
-        agent = control_room.build_agent(settings, TOKEN)
+        agent = control_room.build_agent(settings)
 
         result = agent.cycle()
 
@@ -118,11 +117,11 @@ def test_el_agente_envia_el_telefono_ficticio_y_aplica_los_plazos(tmp_path: Path
 
 def test_el_agente_envia_los_cuatro_datos_de_la_tarea_personales_solo_en_personal(tmp_path: Path):
     with FakeControlRoom() as room:
-        settings = load("dev", write_config(tmp_path, f'[control_room]\nurl = "{room.url}"\n'))
+        settings = settings_for(tmp_path, room.url)
         queue = WorkQueue(settings.queue_db, QUEUE_NAME, actor="ROBOT")
         request = load_personal_request(queue, 2, rng=random.Random(9))
         process_items(queue, ScriptedSimulator())
-        control_room.build_agent(settings, TOKEN).cycle()
+        control_room.build_agent(settings).cycle()
 
     sent = [room.items[item.item_uid] for item in queue.items(request_id=request.request_id)]
     assert [list(item["personal"]) for item in sent] == [["Teléfono", "Nombre", "RUT", "Correo"]] * 2

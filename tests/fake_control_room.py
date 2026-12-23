@@ -45,6 +45,8 @@ class FakeControlRoom:
         self.results: dict[str, list[dict[str, Any]]] = {}
         self.commands_supported = True
         self.personal_data: Any = {"anonymize_after_days": 90, "delete_after_days": 365}
+        self.send_config = False
+        """Si el latido responde ``send_config``: el Control Room no tiene la declaración de esa huella (3.0.0)."""
         self._lock = threading.Lock()
         self._commands_ready = threading.Condition(self._lock)
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(self))
@@ -114,6 +116,7 @@ class FakeControlRoom:
                       "queue_hist_id": self.queue_hist_id, "runs_updated_at": self.runs_updated_at}
             if self.personal_data is not None:
                 answer["personal_data"] = self.personal_data
+            answer["send_config"] = self.send_config
             return 200, answer
         if resource == "queue":
             return self._queue(body)

@@ -23,6 +23,11 @@ py -3.12 -m venv .venv
 
 ## Uso
 
+Desde el agente 3.0.0 (Control Room 0.16.0) el robot se inicia desde el agente de escritorio, que le entrega por su
+entrada estándar la dirección del Control Room, su token y, en una ejecución, quién la pidió, sus tareas y sus
+credenciales. No lee archivos de configuración ni el entorno: iniciado a mano desde una consola, termina con un
+mensaje que lo explica. Los comandos son:
+
 ```powershell
 .venv\Scripts\python -m rpa0001 cargar --items 20          # una solicitud con 20 ítems ficticios
 .venv\Scripts\python -m rpa0001 ejecutar                   # carga una solicitud nueva y trabaja los Pendiente
@@ -40,10 +45,14 @@ py -3.12 -m venv .venv
 | `--revision 5` | 5 % de los ítems en revisión manual (EX-S02) |
 | `--rapido` | sin la demora de 1 a 3 segundos por ítem |
 | `--limite 5` | termina después de 5 ítems |
-| `--origen control_room:ana` | quién la lanzó, para el Control Room (por defecto `RPA_ORIGEN` o `manual`) |
+| `--origen control_room:ana` | quién la lanzó, para el Control Room (por defecto, el que dice el agente de escritorio, o `manual`) |
 | `--items 8`, `--sin-cargar` | solo `ejecutar`: tamaño de la solicitud que carga, o no cargar ninguna |
 
-Los valores por omisión están en `config\dev.toml`, sección `[simulacion]`.
+Sus variables viven en el Control Room, en la pestaña «Variables» del robot, con su valor del código si no se
+cambian: `ITEMS_POR_CARGA` (10), `CARGAR_AL_EJECUTAR` (sí), `SEGUNDOS_MIN` y `SEGUNDOS_MAX` (1 y 3),
+`MAX_INTENTOS` (3) y `PORCENTAJE_NEGOCIO`, `PORCENTAJE_SISTEMA` y `PORCENTAJE_REVISION` (0). También declara una
+credencial opcional, `SISTEMA_FICTICIO`: si llega, la ejecución anota su usuario en el registro (nunca la clave), para
+probar la entrega de punta a punta; nunca se conecta a nada.
 
 El robot declara tres tareas en el Control Room:
 
@@ -53,11 +62,10 @@ El robot declara tres tareas en el Control Room:
 | `trabajar` | Trabaja los ítems Pendiente de toda la cola, con las fallas simuladas |
 | `personales` | Carga una solicitud con datos personales ficticios (ver «Datos personales») y la trabaja: las filas impares terminan Completado y las pares No Completado (EX-N01) |
 
-«Ejecutar ahora» y cada programación del calendario marcan al menos una, y `ejecutar` las recibe en la variable
-`RPA_TAREAS` (por ejemplo, `RPA_TAREAS=cargar` o `RPA_TAREAS=personales`): mandan sobre `--sin-cargar` y sobre
-`[simulacion]`, y el detalle de la ejecución dice cuáles corrió. `personales` sola trabaja solo su solicitud; con
+«Ejecutar ahora» y cada programación del calendario marcan al menos una, y `ejecutar` las recibe en su línea de
+arranque: mandan sobre `--sin-cargar` y sobre `CARGAR_AL_EJECUTAR`, y el detalle de la ejecución dice cuáles corrió. `personales` sola trabaja solo su solicitud; con
 `trabajar`, toda la cola. Las dos cargas son de `--items` ítems (por omisión, `items_por_carga`: 10, así que
-`personales` deja 5 y 5). Una tarea que no existe termina con error, sin trabajar. Sin `RPA_TAREAS` hace lo de siempre.
+`personales` deja 5 y 5). Una tarea que no existe termina con error, sin trabajar. Sin tareas hace lo de siempre.
 
 ## Fallas simuladas
 
@@ -88,22 +96,12 @@ quedan No Completado con EX-N01 y el motivo «Excepción prevista por la prueba�
    .venv\Scripts\python -m controlroom robots crear rpa0001 --nombre "Robot de pruebas"
    ```
 
-2. **Guardar el token** en esta máquina, con la cuenta de Windows que corre el robot:
+2. **En el agente de escritorio**: «Agregar robot» con identificador `rpa0001`, el nombre y la carpeta de este
+   repositorio. Lo demás viene por omisión: el comando `python -m rpa0001 agente` y el log `logs\agente.jsonl`. El
+   agente de escritorio guarda el token del robot y se lo entrega al iniciarlo.
 
-   ```powershell
-   .venv\Scripts\python -m rpa0001 secrets set CONTROL_ROOM --usuario rpa0001
-   ```
-
-   Queda en el Administrador de credenciales como `RPA0001/ControlRoom`. En desarrollo, la variable
-   `RPA0001_CONTROL_ROOM_TOKEN` lo reemplaza.
-
-3. **La dirección del Control Room** va en `config\dev.local.toml` (ver `config\dev.local.toml.ejemplo`). El agente
-   de escritorio la escribe solo al guardar la conexión.
-
-4. **En el agente de escritorio**: «Agregar robot» con identificador `rpa0001`, el nombre y la carpeta de este
-   repositorio. Lo demás viene por omisión: el comando `python -m rpa0001 agente` y el log `logs\agente.jsonl`.
-
-Para probar la conexión sin el agente de escritorio: `.venv\Scripts\python -m rpa0001 agente --una-vez`.
+3. **Si la máquina tenía una configuración de antes** (`config\dev.local.toml`), «Pasar la configuración al Control
+   Room…» en el menú del robot la copia y la borra.
 
 ## La cola vive en el Control Room
 
@@ -165,7 +163,8 @@ robot manda una copia (un Control Room anterior), los aplica el agente en su bas
 - `runtime\buzon.db` y `runtime\buzon-agente.db`: lo que el Control Room todavía no recibió (vacíos en operación
   normal). `runtime\*.migrada-AAAAMMDD`: las bases de antes del paso, por 30 días.
 - `logs\`: un archivo JSONL por comando (`agente.jsonl`, `ejecutar.jsonl`, `procesar.jsonl`).
-- `runtime\`, `logs\` y `config\*.local.toml` no van a git.
+- `runtime\` y `logs\` no van a git. Desde la 3.0.0 no hay archivos de configuración: la configuración vive en el
+  Control Room.
 
 ## Desarrollo
 

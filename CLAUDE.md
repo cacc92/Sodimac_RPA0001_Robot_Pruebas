@@ -16,7 +16,11 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 - La cola vive en el Control Room (agente 2.0.0): la cambian el robot, por la API de la cola central
   (`rpa_core/central`), y los comandos del Control Room que aplica el agente (`rpa_core/agent/commands.py`: candado,
   claves fijas por comando y la historia con el usuario). En la máquina solo queda el buzón de envíos.
-- Tokens y claves: nunca en archivos del repo, en logs ni en el chat. Viven en el Administrador de credenciales.
+- Tokens y claves: nunca en archivos del repo, en logs ni en el chat. Desde el agente 3.0.0 (Control Room 0.16.0, su
+  ADR 0005) el robot no lee nada de su máquina: sus variables y credenciales viven en el Control Room (regla del
+  usuario, 22-12-2026, que no puede violarse) y lo necesario para hablar con él llega del agente de escritorio en la
+  línea de arranque (`rpa_core/bootstrap.py`). `tests/unit/test_architecture.py` prohíbe leer el entorno, `.toml`,
+  `.env` o el Administrador de credenciales.
 - Dependencias con versión exacta, publicadas hace al menos 14 días (hoy, las mismas de RPA00166).
 - Git: usar las skills `git-commit` y `git-workflow-and-versioning` de `.claude/skills/`. Commits convencionales en
   español, separados por tema, solo con la autoría del usuario: sin `Co-Authored-By` ni menciones a Claude o IA.
@@ -30,12 +34,15 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 ## Mapa
 
 - `src/rpa_core/`: framework copiado de RPA00166 (cola SQLite, registro de ejecuciones y pausa en `runs.py`,
-  agente del Control Room en `agent/`, candado, credenciales, configuración y logs). `central/` es la cola en el
+  agente del Control Room en `agent/`, candado, la línea de arranque en `bootstrap.py`, la declaración de su
+  configuración en `settings.py` y logs). `central/` es la cola en el
   Control Room: `ControlRoomQueue` (las mismas funciones de `WorkQueue`, más `take_next`), el buzón `Outbox`,
   `CentralRuns`, `ControlRoomLogHandler` (también la consola de cada ejecución, logger `consola`) y `Adoption` (el paso de la cola, que hace el agente). No conoce al proceso:
   `tests/unit/test_architecture.py` lo revisa.
 - `src/rpa0001/`: el proceso.
-  - `settings.py`: `config/dev.toml` y `dev.local.toml` encima (simulación y Control Room).
+  - `settings.py`: la conexión de la línea de arranque, sus variables (`DECLARATION`: la simulación, con los valores
+    del código, y la credencial opcional ficticia `SISTEMA_FICTICIO`) y las carpetas de trabajo, las de la carpeta
+    donde lo inicia el agente de escritorio.
   - `loader.py`: la solicitud ficticia (`QUEUE_NAME`, productos inventados y el teléfono ficticio de `personal`) y
     la de la tarea `personales` (teléfono, nombre, RUT y correo ficticios, y `resultado_previsto` en el `payload`).
   - `worker.py`: el trabajo con fallas simuladas (EX-N01, EX-S01, EX-S02), reintentos hasta `max_intentos` (después,
@@ -54,11 +61,11 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
   de reintentar EX-S01 o EX-S02, qué pasa al cerrar, qué datos de una solicitud mostrar) van en
   `control_room.TEXTS` y los detalles de cada ejecución en `summary.details` (contrato, «Textos del robot»). Un dato
   personal solo viaja en `personal` del ítem, y el agente aplica sus plazos en la cola (contrato, «Datos personales»).
-- Agente de escritorio: el comando `python -m rpa0001 agente`, el token en `RPA0001/ControlRoom` (también lo leen
-  `ejecutar` y `procesar`: hablan con el Control Room), `logs/agente.jsonl`, `config/dev.local.toml`
-  (`control_room.url`) y los mensajes que lee su `classify_exit` (por ejemplo, «falta control_room.url» y «Falta el
-  token»). Mientras el robot manda una copia (un Control Room anterior), también `runtime/rpa0001.db` y
-  `runtime/control.db`.
+- Agente de escritorio: el comando `python -m rpa0001 agente` (y `ejecutar`), la línea de arranque por la entrada
+  estándar (dirección y token del Control Room, `ca_bundle`, origen, tareas y credenciales), `logs/agente.jsonl` y los
+  mensajes que lee su `classify_exit`. El agente de escritorio lo reconoce como 3.0.0 por
+  `src/rpa_core/bootstrap.py`. Mientras el robot manda una copia (un Control Room anterior), también
+  `runtime/rpa0001.db` y `runtime/control.db`.
 
 ## Comandos
 

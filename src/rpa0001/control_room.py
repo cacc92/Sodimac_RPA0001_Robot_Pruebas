@@ -23,7 +23,6 @@ los borra el ejecutor al aplicar el próximo comando): no le pasa un gancho de l
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from importlib import metadata
@@ -31,7 +30,7 @@ from typing import Any
 
 from rpa0001 import PROCESS_CODE, PROCESS_NAME
 from rpa0001.loader import QUEUE_NAME, TAG_PENDING
-from rpa0001.settings import Settings
+from rpa0001.settings import DECLARATION, ControlRoomSettings, Settings
 from rpa0001.worker import (
     EX_CONTROL_ROOM,
     EX_DATA,
@@ -60,18 +59,14 @@ from rpa_core.agent import (
     status_change_handler,
 )
 from rpa_core.central import Adoption, CentralRuns, ControlRoomLogHandler, ControlRoomQueue, Outbox
-from rpa_core.errors import ConfigurationError, RpaError
+from rpa_core.errors import ConfigurationError
 from rpa_core.locks import single_instance
-from rpa_core.logs import register_secret
 from rpa_core.queue import EXCEPTION, PENDING, WORKING, ItemRecord, QueueReader, StaleItemError, WorkQueue
 from rpa_core.runs import ControlState, RunReader
-from rpa_core.secrets import CredentialStore, WindowsCredentialStore
 
 log = logging.getLogger(__name__)
 
 PACKAGE = "rpa-pruebas"
-TOKEN_ENV = "RPA0001_CONTROL_ROOM_TOKEN"  # noqa: S105 - nombre de la variable, no el token
-"""Reemplaza al Administrador de credenciales (desarrollo y pruebas): el token del robot en el Control Room."""
 EVENT_RETRY = "REINTENTO_CONTROL_ROOM"
 EVENT_CLOSED = "CERRADO_CONTROL_ROOM"
 OPEN = (PENDING, WORKING)
@@ -80,9 +75,9 @@ OPEN = (PENDING, WORKING)
 TASK_LOAD, TASK_WORK, TASK_PERSONAL = "cargar", "trabajar", "personales"
 TASKS = {TASK_LOAD: "Cargar una solicitud ficticia", TASK_WORK: "Trabajar los ítems pendientes",
          TASK_PERSONAL: "Cargar con datos personales: mitad Completado, mitad en excepción"}
-"""Las tareas que elige el Control Room en «Ejecutar ahora» y en el calendario (llegan en ``RPA_TAREAS``). Cargar y
-trabajar juntas son lo de siempre. «personales» carga una solicitud con datos personales ficticios y la trabaja: la
-mitad de sus ítems termina Completado y la otra No Completado (EX-N01)."""
+"""Las tareas que elige el Control Room en «Ejecutar ahora» y en el calendario (llegan en la línea de arranque).
+Cargar y trabajar juntas son lo de siempre. «personales» carga una solicitud con datos personales ficticios y la
+trabaja: la mitad de sus ítems termina Completado y la otra No Completado (EX-N01)."""
 
 TEXTS: dict[str, Any] = {
     "steps": {"carga": "Cargando la cola ficticia", "trabajo": "Trabajando en los ítems ficticios"},
@@ -105,13 +100,13 @@ del contrato: si no, el Control Room ignora todos los textos."""
 
 
 def process_info(max_attempts: int = 3) -> ProcessInfo:
-    """Lo que declara en el latido: sus textos y sus intentos (``simulacion.max_intentos``)."""
+    """Lo que declara en el latido: sus textos, sus intentos (``MAX_INTENTOS``) y su configuración (sin valores)."""
     try:
         version = metadata.version(PACKAGE)
     except metadata.PackageNotFoundError:
         version = "desconocida"
     return ProcessInfo(code=PROCESS_CODE, name=PROCESS_NAME, queue=QUEUE_NAME, version=version, texts=TEXTS,
-                       max_attempts=max_attempts)
+                       max_attempts=max_attempts, config=DECLARATION)
 
 
 def manual_review(item: Mapping[str, Any]) -> str | None:
@@ -120,28 +115,6 @@ def manual_review(item: Mapping[str, Any]) -> str | None:
         return None
     reason = (item.get("progress") or {}).get(MANUAL_REVIEW)
     return str(reason) if reason else None
-
-
-def control_room_token(
-    settings: Settings, *, store_factory: Callable[[], CredentialStore] = WindowsCredentialStore
-) -> str:
-    """El token del robot: la variable ``RPA0001_CONTROL_ROOM_TOKEN`` o el Administrador de credenciales."""
-    token = os.environ.get(TOKEN_ENV, "").strip()
-    if token:
-        register_secret(token)
-        return token
-    target = settings.control_room.credential_target
-    try:
-        token = store_factory().get(target).password
-    except RpaError as error:
-        raise ConfigurationError(
-            "Falta el token del agente para el Control Room",
-            detail=f"guárdelo con: python -m rpa0001 secrets set CONTROL_ROOM --usuario rpa0001 ({error})",
-        ) from error
-    if not token.strip():
-        raise ConfigurationError(f"La credencial {target} no tiene token")
-    register_secret(token.strip())
-    return token.strip()
 
 
 def _target(command: Command, key: str) -> str | None:
@@ -244,11 +217,11 @@ def build_executor(
     )
 
 
-def client_for(settings: Settings, token: str) -> ControlRoomClient:
-    control = settings.control_room
+def client_for(control: ControlRoomSettings) -> ControlRoomClient:
+    """El cliente del Control Room con la conexión que entregó el agente de escritorio al partir."""
     if not control.url:
-        raise ConfigurationError("Falta control_room.url: el robot no tiene a qué Control Room hablarle")
-    return ControlRoomClient(control.url, token, timeout_s=control.timeout_s, tls_verify=control.tls_verify,
+        raise ConfigurationError("Falta la dirección del Control Room: el robot no tiene a quién hablarle")
+    return ControlRoomClient(control.url, control.token, timeout_s=control.timeout_s, tls_verify=control.tls_verify,
                              ca_bundle=control.ca_bundle)
 
 
@@ -261,11 +234,11 @@ def queue_for_commands(client: ControlRoomClient, outbox: Outbox) -> Callable[[s
     return make
 
 
-def build_agent(settings: Settings, token: str) -> Agent:
+def build_agent(settings: Settings) -> Agent:
     """El agente 2.0: pasa la cola al Control Room la primera vez y desde ahí solo manda el latido y aplica los
     comandos (mientras el Control Room no conozca la cola central, manda la copia como antes)."""
     control = settings.control_room
-    client = client_for(settings, token)
+    client = client_for(control)
     agent = Agent(
         client,
         QueueReader(settings.queue_db, QUEUE_NAME),
@@ -287,8 +260,8 @@ class Center:
     """Lo que necesita una ejecución con la cola en el Control Room: el cliente, el buzón, las ejecuciones y el
     registro técnico que se manda al Control Room."""
 
-    def __init__(self, settings: Settings, token: str, component: str) -> None:
-        self.client = client_for(settings, token)
+    def __init__(self, settings: Settings, component: str) -> None:
+        self.client = client_for(settings.control_room)
         self.outbox = Outbox(settings.paths.runtime_dir / "buzon.db", self.client)
         self.runs = CentralRuns(self.outbox)
         self.log_handler = ControlRoomLogHandler(self.client, component)

@@ -35,6 +35,7 @@ from rpa_core.errors import ConfigurationError
 from rpa_core.logs import mask
 from rpa_core.queue import COMPLETED, PENDING, NewItem, QueueReader, RetentionResult, WorkQueue
 from rpa_core.runs import STEP_SPF, ControlState, PersonalDataState, RunReader, RunRegistry
+from rpa_core.settings import Declaration, Secret, Variable
 from tests.fake_control_room import TOKEN, FakeControlRoom
 from tests.support import PAYLOAD
 
@@ -101,7 +102,7 @@ def test_el_latido_lleva_el_estado_del_robot_con_el_formato_del_contrato(robot, 
 
     (beat,) = room.heartbeats
     assert set(beat) == {"agent", "process", "state", "sent_at"}
-    assert beat["agent"] == {"version": "2.1.0", "host": HOST, "pid": 4321, "started_at": "2026-11-19T12:00:00Z"}
+    assert beat["agent"] == {"version": "3.0.0", "host": HOST, "pid": 4321, "started_at": "2026-11-19T12:00:00Z"}
     assert beat["process"] == {"code": "RPA00166", "name": "Carga Promociones Pangui", "queue": QUEUE,
                                "version": "0.1.0"}
     state = beat["state"]
@@ -684,3 +685,27 @@ def test_el_latido_declara_sus_intentos_pero_no_estados_y_la_cola_lleva_la_obser
     assert "status_changes" not in beat["process"]  # «Cambiar estado» es del Control Room: el robot no declara estados
     item = room.items[f"{request_id}:2"]
     assert (item["observation_code"], item["observation_detail"]) == ("OB-S04", "Falta el caso de seguimiento")
+
+
+def test_el_latido_lleva_la_huella_de_la_configuracion_y_la_declaracion_solo_cuando_hace_falta(robot, room):
+    """Agente 3.0.0: el primer latido lleva la declaración completa; después solo su huella, salvo que el Control Room
+    la pida (``send_config``), por ejemplo porque se restauró su base."""
+    declaration = Declaration(variables=(Variable("SPF_URL", "Dirección del sistema"),),
+                              credentials=(Secret("SPF", "Cuenta del sistema"),))
+    process = ProcessInfo(code="RPA00166", name="Carga Promociones Pangui", queue=QUEUE, version="0.1.0",
+                          config=declaration)
+    agent = Agent(ControlRoomClient(room.url, TOKEN, timeout_s=5), QueueReader(robot.queue.db_path, QUEUE),
+                  RunReader(robot.runs.db_path), process, clock=robot.clock, host=HOST, pid=4321)
+    agent.cycle()
+    agent.cycle()
+    room.send_config = True
+    agent.cycle()
+    room.send_config = False
+    agent.cycle()
+    beats = [beat["process"] for beat in room.heartbeats]
+    assert {beat["config_hash"] for beat in beats} == {declaration.fingerprint()}
+    assert ["config" in beat for beat in beats] == [True, False, False, True]
+    assert beats[0]["config"] == {"variables": {"SPF_URL": {"type": "texto", "description": "Dirección del sistema",
+                                                            "required": True}},
+                                  "credentials": {"SPF": {"description": "Cuenta del sistema", "with_user": True,
+                                                          "required": True}}}

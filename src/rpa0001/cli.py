@@ -1,5 +1,10 @@
 """Consola de RPA0001: cargar la cola ficticia, trabajarla, mirar la cola y el agente del Control Room.
 
+Desde el agente 3.0.0 cada comando parte con la línea de arranque que le entrega el agente de escritorio por la entrada
+estándar (``rpa_core.bootstrap``): la dirección del Control Room, el token del robot y, en una ejecución, quién la
+pidió, sus tareas y sus credenciales. Sus variables las pide al Control Room (``settings.DECLARATION``). No lee
+archivos de configuración ni el entorno: iniciado a mano, termina con un mensaje que lo explica.
+
 Códigos de salida (los mismos de RPA00166): 0 bien; 3 quedaron ítems en revisión manual; 5 quedaron ítems No
 Completado (EX-N01: datos inválidos o, en la tarea «personales», excepciones previstas); 1 error; 70 error no
 controlado; 130 cancelado con Ctrl+C.
@@ -9,17 +14,23 @@ from __future__ import annotations
 
 import argparse
 import logging
-import os
 import random
-from collections.abc import Sequence
-from pathlib import Path
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import IO, Any
 
 from pydantic import ValidationError
 
 from rpa0001 import PROCESS_CODE, PROCESS_NAME, control_room
 from rpa0001.loader import LOADER, QUEUE_NAME, load_fake_request, load_personal_request
-from rpa0001.settings import Settings, SimulationSettings, load
+from rpa0001.settings import (
+    DECLARATION,
+    FICTITIOUS_ACCOUNT,
+    ControlRoomSettings,
+    Settings,
+    SimulationSettings,
+    defaults,
+    load,
+)
 from rpa0001.worker import (
     DATA,
     OK,
@@ -35,6 +46,7 @@ from rpa0001.worker import (
     workable,
 )
 from rpa_core.agent import ControlRoomError
+from rpa_core.bootstrap import read as read_start
 from rpa_core.central import (
     ControlRoomLogHandler,
     ControlRoomQueue,
@@ -49,7 +61,6 @@ from rpa_core.cli import (
     EXIT_INTERRUPTED,
     EXIT_OK,
     EXIT_UNEXPECTED,
-    add_secret_commands,
     exit_code_for,
     run_command,
 )
@@ -58,16 +69,11 @@ from rpa_core.locks import single_instance
 from rpa_core.logs import mask, setup_logging
 from rpa_core.queue import ItemRecord, WorkQueue
 from rpa_core.runs import STEP_LOAD, STEP_WORK
-from rpa_core.secrets import WindowsCredentialStore
+from rpa_core.settings import load_variables
 from rpa_core.timeutil import from_iso, to_local
 
 log = logging.getLogger(__name__)
 
-ORIGIN_ENV = "RPA_ORIGEN"
-"""Origen de la ejecución si no se indica ``--origen``: programado, manual o control_room:<usuario>."""
-TASKS_ENV = "RPA_TAREAS"
-"""Las tareas que eligió el Control Room («Ejecutar ahora» o el calendario), separadas por comas. Sin ella, lo de
-siempre."""
 _ORIGIN_MAX = 80
 CANCELLED = "Ejecución cancelada (Ctrl+C)"
 REVIEW_TOTAL = "En revisión manual"
@@ -106,8 +112,22 @@ def work_exit_code(summary: WorkSummary) -> int:
 
 # --- Configuración y opciones --------------------------------------------------------------------------
 
-def _settings(args: argparse.Namespace) -> Settings:
-    return load(args.env, args.config_dir)
+def _settings(args: argparse.Namespace, *, lenient: bool = False) -> Settings:
+    """La configuración de este comando: la conexión y las credenciales del arranque, y las variables del Control Room.
+
+    ``lenient`` (el agente): si el Control Room no responde o le falta un valor, sigue con los valores del código, así
+    el agente igual manda su latido y aplica comandos.
+    """
+    def fetch(control: ControlRoomSettings) -> Mapping[str, Any]:
+        try:
+            return load_variables(control_room.client_for(control), DECLARATION)
+        except (ConfigurationError, ControlRoomError) as error:
+            if not lenient:
+                raise
+            log.warning("Sin las variables del Control Room (se usan las del código): %s", error)
+            return defaults()
+
+    return load(args.start, fetch)
 
 
 def _simulation(settings: Settings, args: argparse.Namespace) -> SimulationSettings:
@@ -155,9 +175,9 @@ def _origin_option(text: str) -> str:
     return value
 
 
-def _origin(args: argparse.Namespace) -> str:
-    """Quién lanzó la ejecución: ``--origen``, la variable ``RPA_ORIGEN`` o «manual»."""
-    return getattr(args, "origen", None) or _clean_origin(os.environ.get(ORIGIN_ENV)) or "manual"
+def _origin(args: argparse.Namespace, settings: Settings) -> str:
+    """Quién lanzó la ejecución: ``--origen``, el que dice el agente de escritorio al partir, o «manual»."""
+    return getattr(args, "origen", None) or _clean_origin(settings.origin) or "manual"
 
 
 def _local(iso_text: str | None) -> str:
@@ -199,13 +219,13 @@ class RunLog:
                           summary=summary)
 
 
-def requested_tasks() -> tuple[str, ...] | None:
-    """Las tareas de ``RPA_TAREAS``, en el orden del catálogo, o ``None`` si no viene. Si no conoce una, ``ValueError``
-    con el mensaje para la consola (el Control Room lo muestra en el resultado de la orden)."""
-    raw = os.environ.get(TASKS_ENV, "").strip()
-    if not raw:
+def requested_tasks(settings: Settings) -> tuple[str, ...] | None:
+    """Las tareas que eligió el Control Room (llegan en la línea de arranque), en el orden del catálogo, o ``None`` si
+    no eligió. Si no conoce una, ``ValueError`` con el mensaje para la consola (el Control Room lo muestra en el
+    resultado de la orden)."""
+    if not settings.tasks:
         return None
-    wanted = [part.strip() for part in raw.split(",") if part.strip()]
+    wanted = [part.strip() for part in settings.tasks if part.strip()]
     unknown = [task for task in wanted if task not in control_room.TASKS]
     if unknown:
         raise ValueError(f"La tarea «{unknown[0][:40]}» no existe en este robot: las tareas son "
@@ -242,7 +262,7 @@ def run_summary(queue: WorkQueue, summary: WorkSummary, files: list[dict[str, An
 # --- Comandos ------------------------------------------------------------------------------------------
 
 def _center(settings: Settings, component: str) -> control_room.Center:
-    return control_room.Center(settings, control_room.control_room_token(settings), component)
+    return control_room.Center(settings, component)
 
 
 def cmd_cargar(args: argparse.Namespace) -> int:
@@ -296,7 +316,7 @@ def cmd_procesar(args: argparse.Namespace) -> int:
 def cmd_ejecutar(args: argparse.Namespace) -> int:
     settings = _settings(args)
     try:
-        tasks = requested_tasks()
+        tasks = requested_tasks(settings)
     except ValueError as error:
         print(error)
         return EXIT_ERROR
@@ -322,17 +342,17 @@ def _work(args: argparse.Namespace, *, command: str, load: int | None, personal:
     try:
         with single_instance(settings.worker_lock, what="el trabajo del robot"):
             return _work_with(args, center, command=command, load=load, personal=personal, simulation=simulation,
-                              simulator=simulator, tasks=tasks)
+                              simulator=simulator, tasks=tasks, settings=settings)
     finally:
         center.close()
 
 
 def _work_with(args: argparse.Namespace, center: control_room.Center, *, command: str, load: int | None,
                personal: int | None, simulation: SimulationSettings, simulator: Simulator,
-               tasks: tuple[str, ...] | None) -> int:
+               tasks: tuple[str, ...] | None, settings: Settings) -> int:
     center.outbox.flush()  # lo que quedó en el buzón sale antes que todo lo nuevo
     try:
-        run = RunLog(center, command, _origin(args))
+        run = RunLog(center, command, _origin(args, settings))
     except RobotPausedError as paused:
         print(f"{_pause_message(paused.pause)} No se trabaja hasta que se reanude.")
         return EXIT_OK
@@ -346,7 +366,10 @@ def _work_with(args: argparse.Namespace, center: control_room.Center, *, command
         print(mask(f"El Control Room no responde: sin él no se trabaja ({error})."))
         return EXIT_ERROR
     center.log_handler.set_run(run.run_id)
-    log.info("Ejecución %s en marcha: %s, origen %s", run.run_id, command, _origin(args))
+    log.info("Ejecución %s en marcha: %s, origen %s", run.run_id, command, _origin(args, settings))
+    account = settings.credentials.get(FICTITIOUS_ACCOUNT)
+    if account is not None:  # nunca se conecta a nada: solo muestra que la credencial llegó (la clave no se escribe)
+        log.info("Cuenta del sistema ficticio recibida del Control Room: usuario %s", account.user or "(sin usuario)")
     queue = center.queue(ROBOT, run.run_id)
     loader_queue = center.queue(LOADER, run.run_id)
     summary = WorkSummary()
@@ -416,13 +439,9 @@ def _print_summary(summary: WorkSummary, code: int) -> None:
 
 def cmd_agente(args: argparse.Namespace) -> int:
     """Agente del Control Room: envía el latido, la cola y las ejecuciones y aplica los comandos que lleguen."""
-    settings = _settings(args)
-    if not settings.control_room.url:
-        print("El agente del Control Room está desactivado: falta control_room.url en config\\<entorno>.local.toml "
-              "(ver config\\dev.local.toml.ejemplo).")
-        return EXIT_OK
+    settings = _settings(args, lenient=True)
     setup_logging("agente", log_dir=settings.paths.logs_dir, console=True)
-    agent = control_room.build_agent(settings, control_room.control_room_token(settings))
+    agent = control_room.build_agent(settings)
     logging.getLogger().addHandler(ControlRoomLogHandler(agent.client, "agente"))  # su registro, también allá
     with single_instance(settings.paths.runtime_dir / "agente.lock", what="el agente del Control Room"):
         if args.una_vez:
@@ -443,18 +462,9 @@ def cmd_agente(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _resolve_secret_target(args: argparse.Namespace, alias: str) -> str:
-    if alias.strip().upper() == "CONTROL_ROOM":
-        return _settings(args).control_room.credential_target
-    raise ConfigurationError(f"Credencial desconocida: {alias} (la única de este robot es CONTROL_ROOM)")
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="rpa0001", description=f"{PROCESS_CODE} - {PROCESS_NAME}: cola ficticia "
                                      "para probar el Control Room (no toca ningún sistema real)")
-    parser.add_argument("--env", help="entorno: dev, qa o prod (por defecto RPA_ENV o dev)")
-    parser.add_argument("--config-dir", type=Path,
-                        help="carpeta de configuración (por defecto RPA_CONFIG_DIR o la del proyecto)")
     parser.add_argument("-v", "--verbose", action="store_true", help="muestra los logs en la consola")
     commands = parser.add_subparsers(dest="command", required=True, metavar="comando")
 
@@ -478,7 +488,7 @@ def build_parser() -> argparse.ArgumentParser:
         work.add_argument("--rapido", action="store_true", help="sin demora por ítem")
         work.add_argument("--origen", type=_origin_option,
                           help="quién la lanza, para el Control Room: programado, manual o control_room:<usuario> "
-                               "(por defecto RPA_ORIGEN o manual)")
+                               "(por defecto, el que dice el agente de escritorio, o manual)")
         work.set_defaults(handler=handler)
     ejecutar.add_argument("--items", type=_positive, help="ítems de la solicitud que carga (por defecto "
                                                           "simulacion.items_por_carga)")
@@ -489,11 +499,15 @@ def build_parser() -> argparse.ArgumentParser:
     agente.add_argument("--una-vez", action="store_true", help="un solo ciclo y termina (para probar la conexión)")
     agente.set_defaults(handler=cmd_agente)
 
-    add_secret_commands(commands, store_factory=lambda _args: WindowsCredentialStore(),
-                        resolve_target=_resolve_secret_target)
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, stdin: IO[str] | None = None) -> int:
+    """Lee la línea de arranque (``stdin``; en las pruebas, un texto) y corre el comando."""
     args = build_parser().parse_args(argv)
-    return run_command(args.handler, args, command_name=args.command)
+
+    def started(parsed: argparse.Namespace) -> int:
+        parsed.start = read_start(stdin)
+        return int(parsed.handler(parsed))
+
+    return run_command(started, args, command_name=args.command)
