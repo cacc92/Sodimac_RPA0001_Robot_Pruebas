@@ -1,7 +1,0 @@
-# Configuración local: copiar como config\dev.local.toml (ese archivo NO va a git). Se aplica encima de
-# config\dev.toml: solo hay que poner lo que cambia. El agente de escritorio del Control Room la escribe
-# solo al guardar la conexión.
-
-[control_room]                                      # agente del Control Room
-url = "https://controlroom.empresa.cl"              # vacío o sin esta línea = agente desactivado
-# ca_bundle = "config\\entidad-ti.pem"              # solo si Windows no reconoce la entidad del certificado

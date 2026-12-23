@@ -1,37 +1,41 @@
-"""Piezas compartidas por las pruebas de RPA0001: configuración en una carpeta temporal y simulación guionada."""
+"""Piezas compartidas por las pruebas de RPA0001: la línea de arranque, la configuración en una carpeta temporal y la
+simulación guionada."""
 
 from __future__ import annotations
 
+import json
 import random
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 from rpa0001.loader import QUEUE_NAME, load_fake_request
-from rpa0001.settings import SimulationSettings
+from rpa0001.settings import Settings, SimulationSettings, defaults, load
 from rpa0001.worker import Simulator
+from rpa_core.bootstrap import parse
 from rpa_core.queue import WorkQueue
+from tests.fake_control_room import TOKEN
 
-DEV_TOML = """environment = "dev"
-
-[paths]
-runtime_dir = "runtime"
-logs_dir = "logs"
-
-[simulacion]
-items_por_carga = 5
-segundos_min = 0
-segundos_max = 0
-"""
+TEST_VARIABLES = {"ITEMS_POR_CARGA": "5", "SEGUNDOS_MIN": "0", "SEGUNDOS_MAX": "0"}
+"""Lo que el Control Room falso tiene de las variables de RPA0001 en las pruebas (sin demora por ítem)."""
 
 
-def write_config(folder: Path, extra: str = "") -> Path:
-    """``folder/config/dev.toml`` (y ``dev.local.toml`` si hay ``extra``); devuelve la carpeta de configuración."""
-    config = folder / "config"
-    config.mkdir(parents=True, exist_ok=True)
-    (config / "dev.toml").write_text(DEV_TOML, encoding="utf-8")
-    if extra:
-        (config / "dev.local.toml").write_text(extra, encoding="utf-8")
-    return config
+def start_line(url: str, token: str = TOKEN, *, origin: str | None = None, tasks: list[str] | None = None,
+               credentials: dict[str, dict[str, Any]] | None = None) -> str:
+    """La línea de arranque que entrega el agente de escritorio (``rpa_core.bootstrap``)."""
+    data: dict[str, Any] = {"control_room": {"url": url, "token": token}}
+    if origin is not None:
+        data["origin"] = origin
+    if tasks is not None:
+        data["tasks"] = tasks
+    if credentials is not None:
+        data["credentials"] = credentials
+    return json.dumps(data) + "\n"
+
+
+def settings_for(folder: Path, url: str, values: dict[str, Any] | None = None) -> Settings:
+    """La configuración de RPA0001 con las carpetas de trabajo en ``folder``, sin pedir nada al Control Room."""
+    return load(parse(start_line(url)), lambda _control: {**defaults(), **(values or {})}, base=folder)
 
 
 class ScriptedSimulator(Simulator):

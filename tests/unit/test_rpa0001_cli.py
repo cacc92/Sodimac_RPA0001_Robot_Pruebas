@@ -2,41 +2,54 @@
 
 from __future__ import annotations
 
+import io
+import json
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from rpa0001 import control_room
 from rpa0001.cli import PLANNED_DETAIL, main
 from rpa0001.loader import RUT
 from rpa_core.queue import COMPLETED, EXCEPTION, PENDING, WORKING
 from tests.fake_central import FakeCentralRoom
-from tests.fake_control_room import TOKEN
-from tests.rpa0001_support import write_config
+from tests.rpa0001_support import TEST_VARIABLES, start_line
 
 
 @pytest.fixture
-def room(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeCentralRoom]:
-    monkeypatch.setenv(control_room.TOKEN_ENV, TOKEN)
+def room() -> Iterator[FakeCentralRoom]:
     with FakeCentralRoom() as fake:
+        fake.variables.update(TEST_VARIABLES)
         yield fake
 
 
+@dataclass
+class Launch:
+    """Lo que le entrega el agente de escritorio al robot al partir (en las pruebas, las tareas cambian)."""
+
+    url: str
+    tasks: list[str] | None = None
+    credentials: dict[str, dict[str, Any]] | None = None
+
+
 @pytest.fixture
-def config(tmp_path: Path, room: FakeCentralRoom) -> Path:
-    return write_config(tmp_path, f'[control_room]\nurl = "{room.url}"\n')
+def config(tmp_path: Path, room: FakeCentralRoom, monkeypatch: pytest.MonkeyPatch) -> Launch:
+    monkeypatch.chdir(tmp_path)  # el agente de escritorio lo inicia en la carpeta del robot
+    return Launch(room.url)
 
 
-def run(config: Path, *args: str) -> int:
-    return main(["--config-dir", str(config), *args])
+def run(config: Launch, *args: str) -> int:
+    line = start_line(config.url, tasks=config.tasks, credentials=config.credentials)
+    return main(list(args), stdin=io.StringIO(line))
 
 
 def runs_of(room: FakeCentralRoom) -> list[dict]:
     return list(room.c_runs.values())
 
 
-def test_cargar_y_ejecutar_dejan_la_cola_completa_y_el_registro(config: Path, room: FakeCentralRoom, capsys):
+def test_cargar_y_ejecutar_dejan_la_cola_completa_y_el_registro(config: Launch, room: FakeCentralRoom, capsys):
     assert run(config, "cargar", "--items", "3") == 0
     assert run(config, "ejecutar", "--items", "2", "--origen", "control_room:ana") == 0
     out = capsys.readouterr().out
@@ -55,17 +68,17 @@ def test_cargar_y_ejecutar_dejan_la_cola_completa_y_el_registro(config: Path, ro
     assert any(batch["run_id"] == record["run_id"] for batch in room.logs.values())  # su registro, allá
     assert run(config, "cola") == 0
     assert "2 Completado" in capsys.readouterr().out
-    assert not (config.parent / "runtime" / "rpa0001.db").exists()  # la cola ya no vive en la máquina
+    assert not (Path.cwd() / "runtime" / "rpa0001.db").exists()  # la cola ya no vive en la máquina
 
 
-def test_las_tareas_del_control_room_eligen_cargar_trabajar_o_las_dos(config: Path, room: FakeCentralRoom, capsys,
+def test_las_tareas_del_control_room_eligen_cargar_trabajar_o_las_dos(config: Launch, room: FakeCentralRoom, capsys,
                                                                       monkeypatch):
-    monkeypatch.setenv("RPA_TAREAS", "cargar")
+    config.tasks = ["cargar"]
     assert run(config, "ejecutar", "--items", "2", "--sin-cargar") == 0  # la tarea manda sobre --sin-cargar
     assert "pidió solo cargar" in capsys.readouterr().out
-    monkeypatch.setenv("RPA_TAREAS", "trabajar")
+    config.tasks = ["trabajar"]
     assert run(config, "ejecutar", "--items", "4") == 0  # solo trabaja: no carga los 4
-    monkeypatch.setenv("RPA_TAREAS", "trabajar,cargar")
+    config.tasks = ["trabajar", "cargar"]
     assert run(config, "ejecutar", "--items", "1") == 0
     by_tasks = {record["summary"]["details"][0]["value"]: record["summary"] for record in runs_of(room)}
     load, work = "Cargar una solicitud ficticia", "Trabajar los ítems pendientes"
@@ -73,16 +86,16 @@ def test_las_tareas_del_control_room_eligen_cargar_trabajar_o_las_dos(config: Pa
     assert (by_tasks[work]["files"], by_tasks[work]["processed"]["total"]) == ([], 2)
     both = by_tasks[f"{load}, {work}"]
     assert (both["files"][0]["rows"], both["processed"]["total"]) == (1, 1)
-    monkeypatch.setenv("RPA_TAREAS", "cargar,borrar_todo")
+    config.tasks = ["cargar", "borrar_todo"]
     assert run(config, "ejecutar") == 1
     assert "La tarea «borrar_todo» no existe en este robot" in capsys.readouterr().out
     assert len(runs_of(room)) == 3  # no trabajó ni registró otra ejecución
 
 
-def test_la_tarea_personales_deja_la_mitad_completado_y_la_otra_en_excepcion(config: Path, room: FakeCentralRoom,
+def test_la_tarea_personales_deja_la_mitad_completado_y_la_otra_en_excepcion(config: Launch, room: FakeCentralRoom,
                                                                              capsys, monkeypatch):
     assert run(config, "cargar", "--items", "2") == 0  # otra solicitud: esta tarea no la toca
-    monkeypatch.setenv("RPA_TAREAS", "personales")
+    config.tasks = ["personales"]
     assert run(config, "ejecutar", "--items", "4", "--sistema", "100") == 5
     out = capsys.readouterr().out
     assert "4 ítems ficticios con datos personales" in out and "No Completado (EX-N01, excepción prevista)" in out
@@ -100,7 +113,7 @@ def test_la_tarea_personales_deja_la_mitad_completado_y_la_otra_en_excepcion(con
                if uid.startswith(mine))
 
 
-def test_las_fallas_cambian_el_codigo_de_salida_y_el_veredicto(config: Path, room: FakeCentralRoom):
+def test_las_fallas_cambian_el_codigo_de_salida_y_el_veredicto(config: Launch, room: FakeCentralRoom):
     assert run(config, "ejecutar", "--negocio", "100") == 5
     assert run(config, "ejecutar", "--revision", "100") == 3
     by_code = {record["exit_code"]: record for record in runs_of(room)}
@@ -109,7 +122,7 @@ def test_las_fallas_cambian_el_codigo_de_salida_y_el_veredicto(config: Path, roo
     assert run(config, "procesar") == 0  # lo que está en revisión manual no se toma solo
 
 
-def test_con_pausa_en_el_control_room_no_trabaja(config: Path, room: FakeCentralRoom, capsys):
+def test_con_pausa_en_el_control_room_no_trabaja(config: Launch, room: FakeCentralRoom, capsys):
     room.paused = {"since": "2026-12-18T11:00:00Z", "by": "ana.perez", "reason": "mantención"}
     assert run(config, "ejecutar") == 0
     out = capsys.readouterr().out
@@ -117,19 +130,19 @@ def test_con_pausa_en_el_control_room_no_trabaja(config: Path, room: FakeCentral
     assert room.c_requests == {} and room.c_runs == {}  # ni siquiera cargó
 
 
-def test_una_ejecucion_a_la_vez_aunque_sea_en_otra_maquina(config: Path, room: FakeCentralRoom, capsys):
+def test_una_ejecucion_a_la_vez_aunque_sea_en_otra_maquina(config: Launch, room: FakeCentralRoom, capsys):
     room.c_runs["otra"] = {"run_id": "otra", "host": "SRV-RPA02", "status": "EN_CURSO"}
     assert run(config, "ejecutar") == 1
     assert "ya tiene una ejecución en curso en SRV-RPA02" in capsys.readouterr().out
 
 
-def test_sin_control_room_no_se_trabaja(config: Path, room: FakeCentralRoom, capsys):
+def test_sin_control_room_no_se_trabaja(config: Launch, room: FakeCentralRoom, capsys):
     room.down = True
-    assert run(config, "ejecutar") == 1
-    assert "El Control Room no responde: sin él no se trabaja" in capsys.readouterr().out
+    assert run(config, "ejecutar") == 3  # desde la 3.0.0 no parte: sus variables viven allá (EXPCLASS02)
+    assert "variables, HTTP 503" in capsys.readouterr().err
 
 
-def test_cola_muestra_los_items_de_una_solicitud(config: Path, room: FakeCentralRoom, capsys):
+def test_cola_muestra_los_items_de_una_solicitud(config: Launch, room: FakeCentralRoom, capsys):
     assert run(config, "cola") == 0
     assert "no tiene solicitudes" in capsys.readouterr().out
     run(config, "cargar", "--items", "2")
@@ -139,20 +152,42 @@ def test_cola_muestra_los_items_de_una_solicitud(config: Path, room: FakeCentral
     assert run(config, "cola", "--solicitud", "R-19990101-0001") == 5
 
 
-def test_el_agente_sin_direccion_queda_desactivado(tmp_path: Path, capsys):
-    config = write_config(tmp_path)
-    assert run(config, "agente", "--una-vez") == 0
-    assert "falta control_room.url" in capsys.readouterr().out
+def test_iniciado_sin_el_agente_de_escritorio_no_trabaja(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    """Desde el agente 3.0.0 el robot no lee su configuración de archivos: sin la línea de arranque, lo dice."""
+    monkeypatch.chdir(tmp_path)
+    assert main(["ejecutar"], stdin=io.StringIO("")) == 2
+    assert "se inicia desde el agente de escritorio" in capsys.readouterr().err
+    assert main(["agente", "--una-vez"], stdin=io.StringIO("{}\n")) == 2
+    assert not (tmp_path / "runtime").exists() and not (tmp_path / "config").exists()
 
 
-def test_opciones_invalidas(config: Path, capsys):
+def test_usa_las_variables_del_control_room_y_dice_cual_no_sirve(config: Launch, room: FakeCentralRoom, capsys):
+    room.variables["ITEMS_POR_CARGA"] = "3"
+    assert run(config, "cargar") == 0
+    assert "cargada con 3 ítems" in capsys.readouterr().out
+    declared = room.declared[-1]
+    assert declared["config_hash"] and set(declared["config"]["variables"]) >= {"ITEMS_POR_CARGA", "MAX_INTENTOS"}
+    room.variables["MAX_INTENTOS"] = "tres"
+    assert run(config, "ejecutar") == 2
+    assert "no cumplen su tipo MAX_INTENTOS" in capsys.readouterr().err
+
+
+def test_la_cuenta_ficticia_llega_y_su_clave_no_se_escribe(config: Launch, room: FakeCentralRoom):
+    secret = "clave-de-prueba-Zq7"  # inventada para las pruebas
+    config.credentials = {"SISTEMA_FICTICIO": {"user": "rpa.ficticio", "secret": secret}}
+    assert run(config, "ejecutar", "--items", "1") == 0
+    sent = json.dumps([body for _resource, body, _headers in room.calls], ensure_ascii=False)
+    assert "rpa.ficticio" in sent and secret not in sent  # el registro técnico dice el usuario, nunca la clave
+    log = (Path.cwd() / "logs").rglob("*.jsonl")
+    assert all(secret not in path.read_text(encoding="utf-8") for path in log)
+
+
+def test_opciones_invalidas(config: Launch, capsys):
     assert run(config, "ejecutar", "--negocio", "70", "--revision", "40") == 2  # configuración: EXPCLASS01
     assert "Las opciones de la simulación no son válidas" in capsys.readouterr().err
-    assert run(config, "secrets", "check", "SPF") == 2
-    assert "la única de este robot es CONTROL_ROOM" in capsys.readouterr().err
 
 
-def test_una_ejecucion_cortada_queda_interrumpida_y_su_item_vuelve(config: Path, room: FakeCentralRoom):
+def test_una_ejecucion_cortada_queda_interrumpida_y_su_item_vuelve(config: Launch, room: FakeCentralRoom):
     import socket
 
     run(config, "cargar", "--items", "1")

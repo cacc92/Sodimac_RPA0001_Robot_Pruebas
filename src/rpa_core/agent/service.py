@@ -58,6 +58,7 @@ from rpa_core.logs import mask
 from rpa_core.queue.reader import QueueNotFoundError, QueueReader
 from rpa_core.queue.work_queue import RetentionResult, WorkQueue
 from rpa_core.runs import ControlState, RunReader
+from rpa_core.settings import Declaration
 from rpa_core.timeutil import Clock, SystemClock, from_iso, to_iso
 
 if TYPE_CHECKING:  # el paso de la cola usa el cliente del agente: importarlo aquí sería circular
@@ -65,7 +66,7 @@ if TYPE_CHECKING:  # el paso de la cola usa el cliente del agente: importarlo aq
 
 log = logging.getLogger(__name__)
 
-AGENT_VERSION = "2.1.0"
+AGENT_VERSION = "3.0.0"
 AUTH_RETRY_S = 300
 """Con 401/403 el agente reintenta cada 5 min: alguien debe corregir la credencial o reactivar el robot."""
 MAX_BACKOFF_S = 300
@@ -102,6 +103,9 @@ class ProcessInfo:
     texts: Mapping[str, Any] | None = None
     max_attempts: int | None = None
     """Cuántas veces intenta el proceso un ítem con un error del proceso antes de dejarlo No Completado."""
+    config: Declaration | None = None
+    """Desde la 3.0.0: lo que el proceso declara de su configuración, que vive en el Control Room (sin valores). El
+    latido lleva su huella; la declaración completa, en el primero y cuando el Control Room la pide."""
 
 
 @dataclass
@@ -219,6 +223,9 @@ class Agent:
         """La cola en el Control Room para aplicar un comando (``actor``, ``command_id``)."""
         self.central = False
         """Si la cola ya vive en el Control Room: entonces el ciclo es solo el latido, sin copia ni plazos."""
+        self._send_config = True
+        """Si el próximo latido lleva la declaración completa de la configuración (el primero, o si el Control Room la
+        pidió con ``send_config``)."""
 
     # --- ciclo ---------------------------------------------------------------------------------------
 
@@ -230,7 +237,7 @@ class Agent:
         if not self.central and self.adoption is not None:
             self._adopt()
         if self.central:
-            self.client.heartbeat(self._heartbeat({"paused": False, "queue_ok": True}))
+            self._after_heartbeat(self.client.heartbeat(self._heartbeat({"paused": False, "queue_ok": True})))
             return CycleResult(central=True)
         return self.copy_cycle()
 
@@ -260,6 +267,7 @@ class Agent:
         result = CycleResult()
         state, queue_ok = self._state()
         ack = self.client.heartbeat(self._heartbeat(state))
+        self._after_heartbeat(ack)
         queue_mark = _int(ack.get("queue_hist_id"))
         runs_mark = str(ack.get("runs_updated_at") or "")
         result.queue_hist_id, result.runs_updated_at = queue_mark, runs_mark
@@ -399,15 +407,25 @@ class Agent:
         return state, error is None
 
     def _heartbeat(self, state: dict[str, Any]) -> dict[str, Any]:
+        config: dict[str, Any] = {}
+        if self.process.config is not None:
+            config["config_hash"] = self.process.config.fingerprint()
+            if self._send_config:
+                config["config"] = self.process.config.contract()
         return {
             "agent": {"version": self.version, "host": self.host, "pid": self.pid, "started_at": self._started_at},
             "process": {"code": self.process.code, "name": self.process.name, "queue": self.process.queue,
                         "version": self.process.version,
                         **({"texts": dict(self.process.texts)} if self.process.texts else {}),
-                        **({"max_attempts": self.process.max_attempts} if self.process.max_attempts else {})},
+                        **({"max_attempts": self.process.max_attempts} if self.process.max_attempts else {}),
+                        **config},
             "state": state,
             "sent_at": to_iso(self._clock.now()),
         }
+
+    def _after_heartbeat(self, ack: dict[str, Any]) -> None:
+        """Después de un latido recibido: la declaración se manda de nuevo solo si el Control Room la pide."""
+        self._send_config = bool(ack.get("send_config"))
 
     # --- datos personales -----------------------------------------------------------------------------
 

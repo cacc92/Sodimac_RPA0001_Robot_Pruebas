@@ -1,12 +1,10 @@
 """Comandos de operación reutilizables por cualquier proceso.
 
-Cada proceso los agrega a su propia línea de comandos indicando cómo obtener el almacén de
-credenciales y el nombre real de una credencial a partir de un alias (por ejemplo ``CONTROL_ROOM`` →
-``RPA0001/ControlRoom``). ``run_command`` ejecuta un comando con códigos de salida estables, para que el
-monitoreo pueda distinguirlos.
+``run_command`` ejecuta un comando con códigos de salida estables, para que el monitoreo pueda distinguirlos.
 
-Copia de ``rpa_core.cli`` del robot RPA00166, sin los comandos del bloqueo de ingreso (``login-gate``),
-que dependen del navegador.
+Copia de ``rpa_core.cli`` del robot RPA00166, sin los comandos del bloqueo de ingreso (``login-gate``), que dependen
+del navegador. Desde el agente 3.0.0 tampoco trae ``secrets``: el robot no guarda ni lee credenciales en su máquina
+(viven en el Control Room y llegan en la línea de arranque, ``rpa_core.bootstrap``).
 """
 
 from __future__ import annotations
@@ -18,12 +16,9 @@ import os
 import socket
 import sys
 from collections.abc import Callable
-from typing import Any
 
 from rpa_core.errors import EXPCLASS01, LoginBlockedError, RpaError, SystemException
 from rpa_core.logs import mask
-from rpa_core.secrets import CredentialStore
-from rpa_core.timeutil import to_local
 
 log = logging.getLogger(__name__)
 
@@ -39,8 +34,6 @@ EXIT_NOT_CERTIFIED = 6
 EXIT_UNEXPECTED = 70
 EXIT_INTERRUPTED = 130
 
-StoreFactory = Callable[[argparse.Namespace], CredentialStore]
-TargetResolver = Callable[[argparse.Namespace, str], str]
 Handler = Callable[[argparse.Namespace], int]
 
 
@@ -77,38 +70,3 @@ def operator_identity() -> str:
     except OSError:
         user = getpass.getuser()
     return f"{user}@{socket.gethostname()}"
-
-
-def add_secret_commands(commands: Any, *, store_factory: StoreFactory, resolve_target: TargetResolver) -> None:
-    """Agrega ``secrets set|check|delete <alias>``."""
-    parser = commands.add_parser("secrets", help="credenciales del robot en el Administrador de credenciales")
-    actions = parser.add_subparsers(dest="secrets_action", required=True, metavar="acción")
-    set_parser = actions.add_parser("set", help="guarda usuario y clave; la clave se pide sin mostrarla")
-    set_parser.add_argument("alias", help="alias de la credencial, por ejemplo SPF")
-    set_parser.add_argument("--usuario", required=True)
-    actions.add_parser("check", help="muestra el usuario y la fecha de actualización, nunca la clave").add_argument(
-        "alias"
-    )
-    actions.add_parser("delete", help="borra la credencial").add_argument("alias")
-    parser.set_defaults(handler=lambda args: _run_secrets(args, store_factory, resolve_target))
-
-
-def _run_secrets(args: argparse.Namespace, store_factory: StoreFactory, resolve_target: TargetResolver) -> int:
-    target = resolve_target(args, args.alias)
-    store = store_factory(args)
-    if args.secrets_action == "set":
-        password = getpass.getpass(f"Clave para {target} (no se muestra): ")
-        if password != getpass.getpass("Repita la clave: "):
-            print("Las claves no coinciden; no se guardó nada.")
-            return EXIT_BAD_INPUT
-        store.set(target, args.usuario, password)
-        print(f"Credencial {target} guardada para el usuario {args.usuario}.")
-        return EXIT_OK
-    if args.secrets_action == "check":
-        credential = store.get(target)
-        written = f"{to_local(credential.last_written):%Y-%m-%d %H:%M}" if credential.last_written else "sin fecha"
-        print(f"{target}: usuario {credential.username}, actualizada el {written} (hora de Chile).")
-        return EXIT_OK
-    store.delete(target)
-    print(f"Credencial {target} borrada.")
-    return EXIT_OK
