@@ -18,7 +18,11 @@ SECRET = "clave-de-prueba-Zq7"  # inventada para las pruebas
 
 
 def test_el_proyecto_no_trae_archivos_de_configuracion():
-    assert not (PROJECT / "config").exists() or not any((PROJECT / "config").glob("*.toml"))
+    """El repositorio no trae archivos de configuración. Un ``.local.toml`` que quedó en una máquina de antes de la
+    3.0.0 no es del repositorio (git lo ignora): lo pasa y lo borra «Pasar la configuración al Control Room»."""
+    folder = PROJECT / "config"
+    found = folder.glob("*.toml") if folder.exists() else []
+    assert [path for path in found if not path.name.endswith(".local.toml")] == []
 
 
 def test_la_linea_de_arranque_trae_la_conexion_las_tareas_y_las_credenciales():
