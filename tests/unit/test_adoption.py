@@ -74,7 +74,26 @@ def test_el_agente_manda_lo_ultimo_pasa_la_cola_y_deja_la_maquina_sin_bases(room
     sent = len(room.calls_to("queue"))
     agent.cycle()  # desde ahora, solo el latido
     assert len(room.calls_to("queue")) == sent
-    assert room.heartbeats[-1]["agent"]["version"] == "3.0.0"
+    assert room.heartbeats[-1]["agent"]["version"] == "3.0.1"
+
+
+def test_un_item_largo_no_impide_pasar_la_cola(room: FakeCentralRoom, runtime: Path):
+    """Si el Control Room rechaza un solo ítem, rechaza la copia entera: el robot quedaría sin su cola."""
+    queue = WorkQueue(runtime / "robot.db", QUEUE)
+    skus = [9_000_000 + number for number in range(5000)]
+    request = queue.add_request(
+        source="archivo", source_name="largo.xlsx", content_sha256="h2", detail="d" * 12_000,
+        items=[NewItem(row_number=1, key=",".join(str(sku) for sku in skus), payload={"skus": skus, "fila": 1}),
+               NewItem(row_number=2, key="9000001", payload={"skus": [9000001]})])
+    queue.update_item(f"{request.request_id}:1", event="REVISION", detail="x" * 12_000, exception_code="EX-S10",
+                      exception_detail="y" * 12_000, progress={"etapa": "reglas", "revision_manual": "z" * 9000})
+    agent = agent_for(room, runtime)
+    assert agent.cycle().central and room.adopted
+    long, short = (room.items[f"{request.request_id}:{row}"] for row in (1, 2))
+    assert long["key"].startswith("9000000,9000001,") and len(long["key"]) == 200
+    assert long["payload"]["fila"] == 1 and long["payload"]["skus"][:2] == skus[:2]
+    assert long["progress"]["etapa"] == "reglas" and long["progress"]["revision_manual"].startswith("zzz")
+    assert short["key"] == "9000001" and short["payload"] == {"skus": [9000001]}  # los que caben van tal cual
 
 
 def test_con_un_control_room_anterior_sigue_con_la_copia(runtime: Path):
@@ -106,11 +125,7 @@ def test_las_bases_renombradas_se_borran_a_los_30_dias(room: FakeCentralRoom, ru
 def test_cambiar_estado_se_aplica_en_la_cola_del_control_room_una_sola_vez(room: FakeCentralRoom, runtime: Path):
     agent = agent_for(room, runtime)
     agent.cycle()
-    room.c_items.update({item["item_uid"]: {**item, "item_id": index, "lease": None, "manual_review": None,
-                                            "observation_code": None, "observation_detail": None,
-                                            "personal_cleared_at": None, "progress": item.get("progress") or {}}
-                         for index, item in enumerate(room.items.values(), start=1)})  # la copia ya es la cola
-    uid = next(iter(room.c_items))
+    uid = next(iter(room.c_items))  # la copia ya es la cola
     for _ in range(2):  # el mismo comando entregado dos veces (por ejemplo, se perdió su resultado)
         room.queue_command("change_status", command_id="c0123456789abcdef",
                            target={"items": [uid], "to": "No Completado"}, reason="No corresponde")

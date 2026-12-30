@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rpa-pruebas"
-version = "0.2.0"
+version = "0.2.1"
 description = "RPA0001 Robot de pruebas: carga una cola ficticia y completa sus ítems, sin tocar ningún sistema real"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

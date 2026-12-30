@@ -9,6 +9,8 @@ errores (``StaleItemError``, ``DuplicateRequestError``). Además:
 - Los cambios que ya ocurrieron pasan por el buzón (``Outbox.write``): si el Control Room no responde, quedan guardados
   y salen después, y el robot recibe ``QueuedWriteError``. Con ``durable=False`` (la marca antes de un clic
   irreversible) no pasan por el buzón: o el Control Room responde ahora, o no hubo cambio.
+- ``without_waiting`` da la misma cola para solo avisar: el robot sigue de inmediato, sin esperar al Control Room ni
+  cortarse por lo que responda.
 - ``key_seed`` da claves fijas a las escrituras (``<seed>:1``, ``<seed>:2``…): el agente lo usa con el ``command_id``
   de «Cambiar estado», así un comando repetido no se aplica dos veces.
 - Los plazos de los datos personales los aplica el Control Room: ``apply_personal_data_retention`` no hace nada.
@@ -16,6 +18,8 @@ errores (``StaleItemError``, ``DuplicateRequestError``). Además:
 
 from __future__ import annotations
 
+import copy
+import itertools
 import json
 import re
 import uuid
@@ -25,6 +29,7 @@ from typing import Any, NoReturn
 from urllib.parse import quote, urlencode
 
 from rpa_core.agent.client import ControlRoomAnswerError, ControlRoomClient
+from rpa_core.agent.payloads import KEY_MAX, PROGRESS_MAX, cut, fit
 from rpa_core.central.errors import (
     ItemTakenError,
     NotCentralError,
@@ -32,11 +37,13 @@ from rpa_core.central.errors import (
     RobotPausedError,
     RunBusyError,
     RunEndedError,
+    SentLaterError,
 )
 from rpa_core.central.outbox import Outbox
 from rpa_core.errors import ConfigurationError
 from rpa_core.queue.work_queue import (
     STATUSES,
+    ClosedItemError,
     DuplicateRequestError,
     ItemRecord,
     NewItem,
@@ -51,6 +58,7 @@ CHANGES_MAX = 1000
 LOAD_BYTES = 4 * 1024 * 1024
 """Una carga más grande va en partes (el Control Room acepta hasta 5 MB por pedido)."""
 LOAD_ITEMS = 5000
+_TEXTS = ("detail", "exception_detail", "observation_detail")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 """Un identificador como lo acepta el Control Room (hasta 64 caracteres)."""
 
@@ -91,23 +99,42 @@ class ControlRoomQueue:
         self.run_id = run_id
         """La ejecución en curso: los ítems que toma o deja Procesando quedan prestados a ella."""
         self.key_seed: str | None = None
-        self._keys = 0
+        self._keys = itertools.count(1)
+        """Cuenta las claves fijas. La comparte ``without_waiting``: dos cambios nunca llevan la misma."""
         self._clock = clock or SystemClock()
+        self._waits = True
+        self._only_if: dict[str, Any] = {}
+
+    def without_waiting(self) -> ControlRoomQueue:
+        """Esta cola, para avisar de lo que ya ocurrió sin esperar al Control Room: cada cambio queda en el buzón, lo
+        entrega otro hilo en orden y siempre levanta ``SentLaterError`` (no hay respuesta que devolver). Leer, tomar un
+        ítem y ``durable=False`` siguen esperando su respuesta; leer no insiste si el Control Room se queda callado."""
+        other = copy.copy(self)
+        other._waits = False
+        return other
+
+    def only_if(self, progress: Mapping[str, Any]) -> ControlRoomQueue:
+        """Esta cola, con una condición para todos sus cambios a ítems: valen solo mientras el avance del ítem tenga
+        esos valores. Así, un aviso que sale tarde del buzón no cambia un ítem que ya es de otra máquina o que una
+        persona ya resolvió: el Control Room lo rechaza (``item_cambiado``)."""
+        other = copy.copy(self)
+        other._only_if = {**self._only_if, **progress}
+        return other
 
     # --- envío ---------------------------------------------------------------------------------------------------
 
     def _key(self) -> str | None:
-        if self.key_seed is None:
-            return None
-        self._keys += 1
-        return f"{self.key_seed}:{self._keys}"
+        return None if self.key_seed is None else f"{self.key_seed}:{next(self._keys)}"
 
     def _write(self, method: str, resource: str, body: dict[str, Any] | None = None, *,
                durable: bool = True) -> dict[str, Any]:
+        if durable and not self._waits:
+            self.outbox.later(method, resource, body, key=self._key())
+            raise SentLaterError("El aviso quedó en el buzón y sale sin que el robot lo espere")
         try:
             if durable:
                 return self.outbox.write(method, resource, body, key=self._key())
-            return self.outbox.send_now(method, resource, body, key=self._key())
+            return self.outbox.send_now(method, resource, body, key=self._key(), wait=True)
         except ControlRoomAnswerError as error:
             raise_answer(error, self._request)
 
@@ -115,7 +142,7 @@ class ControlRoomQueue:
         wanted = {name: value for name, value in query.items() if value is not None}
         path = f"{resource}?{urlencode(wanted)}" if wanted else resource
         try:
-            return self.outbox.send_now("GET", path)
+            return self.outbox.send_now("GET", path, patient=self._waits)
         except ControlRoomAnswerError as error:
             if error.status == 404:
                 return {}
@@ -148,12 +175,12 @@ class ControlRoomQueue:
         if len(parts) <= 1:
             answer = self._write("POST", "queue/requests", {**head, "items": parts[0] if parts else []})
             return self._request(answer["request"])
-        writes = _Writes(self._write)  # si una parte queda en el buzón, las que siguen van detrás de ella
+        writes = _Writes(self)
         writes.send("POST", "queue/requests", {**head, "items": parts[0], "loading": True})
         for part in parts[1:]:
             writes.send("POST", f"queue/requests/{quote(request_id, safe='')}/items",
                         {"items": part, "actor": self.actor})
-        answer = writes.send("POST", f"queue/requests/{quote(request_id, safe='')}/confirm")
+        answer = writes.send("POST", f"queue/requests/{quote(request_id, safe='')}/confirm", needed=True)
         if answer is None:  # si la confirmación salió, todo lo anterior ya había llegado antes que ella
             raise writes.queued or QueuedWriteError("La carga quedó en el buzón")
         return self._request(answer["request"])
@@ -186,6 +213,7 @@ class ControlRoomQueue:
     def items(self, *, request_id: str | None = None, status: str | None = None,
               key: str | None = None) -> list[ItemRecord]:
         """Los ítems en el orden en que entraron (todas las páginas)."""
+        key = key[:KEY_MAX] if key else key  # como quedó guardada
         found: list[ItemRecord] = []
         after = 0
         while True:
@@ -207,7 +235,8 @@ class ControlRoomQueue:
         que eligió el proceso) con préstamo para la ejecución en curso (``run_id``), o ``None`` si no queda. Con
         ``skip_manual_review=False`` también entrega los que esperan revisión manual (una fila que pidió una persona).
         Con el robot en pausa, ``RobotPausedError``; si la ejecución ya terminó para el Control Room,
-        ``RunEndedError``."""
+        ``RunEndedError``. Si el Control Room no responde, lo espera un par de minutos antes de
+        ``ControlRoomUnavailableError``, que detiene la ejecución."""
         if not self.run_id:
             raise ConfigurationError("Para tomar ítems hace falta una ejecución en curso")
         body: dict[str, Any] = {"run_id": self.run_id, "request_id": request_id, "event": event, "detail": detail,
@@ -234,20 +263,23 @@ class ControlRoomQueue:
                     add_attempt: bool = False, reset_attempts: bool = False, observation_code: str | None = None,
                     observation_detail: str | None = None, clear_codes: bool = False,
                     personal: Mapping[str, str] | None = None, full_data: Mapping[str, Any] | None = None,
-                    durable: bool = True) -> ItemRecord:
+                    only_statuses: Collection[str] | None = None, durable: bool = True) -> ItemRecord:
         """Como ``WorkQueue.update_item``. Con ``durable=False`` no pasa por el buzón (una marca antes de un clic
-        irreversible: si el Control Room no responde, no cambió nada y ``ControlRoomUnavailableError``)."""
+        irreversible: si el Control Room no responde en un par de minutos, no cambió nada y
+        ``ControlRoomUnavailableError``)."""
         change = _change(item_uid, event=event, detail=detail, status=status, tag=tag, progress=progress,
                          exception_code=exception_code, exception_detail=exception_detail,
-                         actor=actor or self.actor, expect_progress=expect_progress, add_attempt=add_attempt,
-                         reset_attempts=reset_attempts, observation_code=observation_code,
+                         actor=actor or self.actor, expect_progress=self._expected(expect_progress),
+                         add_attempt=add_attempt, reset_attempts=reset_attempts, observation_code=observation_code,
                          observation_detail=observation_detail, clear_codes=clear_codes, personal=personal,
-                         full_data=full_data)
+                         full_data=full_data, only_statuses=only_statuses)
         answer = self._write("POST", "queue/items/change", {"run_id": self.run_id, "changes": [change]},
                              durable=durable)
         changed = answer.get("items") or []
         if changed:
             return self._item(changed[0])
+        if only_statuses is not None:  # el Control Room lo deja igual y no lo devuelve
+            raise ClosedItemError(f"El ítem {item_uid} ya no está {' ni '.join(only_statuses)}")
         current = self.item(item_uid)
         if current is None:  # pragma: no cover - el Control Room acaba de responder por él
             raise ConfigurationError(f"No existe el ítem {item_uid} en la cola {self.queue_name}")
@@ -259,6 +291,7 @@ class ControlRoomQueue:
                      progress: Mapping[str, Any] | Callable[[str], Mapping[str, Any] | None] | None = None,
                      exception_code: str | None = None, exception_detail: str | None = None,
                      actor: str | None = None, only_statuses: Collection[str] | None = None,
+                     expect_progress: Mapping[str, Any] | None = None,
                      reset_attempts: bool = False, observation_code: str | None = None,
                      observation_detail: str | None = None, clear_codes: bool = False,
                      personal: Mapping[str, str] | Callable[[str], Mapping[str, str] | None] | None = None,
@@ -266,8 +299,9 @@ class ControlRoomQueue:
                      ) -> list[ItemRecord]:
         """Como ``WorkQueue.update_items``: el mismo cambio a varios ítems, todos o ninguno (de a 1.000 o 4 MB).
         ``detail``, ``progress``, ``personal`` y ``full_data`` pueden ser una función del ``item_uid`` (lo propio de
-        cada ítem). Si una parte queda en el buzón, las que siguen van detrás de ella y al final
-        ``QueuedWriteError``."""
+        cada ítem). ``expect_progress``, como en ``update_item``: si uno de los ítems que se cambian no lo cumple, no
+        cambia ninguno (los que no están en ``only_statuses`` se saltan antes). Si una parte queda en el buzón, las que
+        siguen van detrás de ella y al final ``QueuedWriteError``."""
         def each(value: Any, uid: str) -> Any:
             return value(uid) if callable(value) else value
 
@@ -276,16 +310,20 @@ class ControlRoomQueue:
                     exception_code=exception_code, exception_detail=exception_detail, actor=actor or self.actor,
                     reset_attempts=reset_attempts, observation_code=observation_code,
                     observation_detail=observation_detail, clear_codes=clear_codes, only_statuses=only_statuses,
-                    personal=each(personal, uid), full_data=each(full_data, uid))
+                    expect_progress=self._expected(expect_progress), personal=each(personal, uid),
+                    full_data=each(full_data, uid))
             for uid in dict.fromkeys(item_uids)]
         changed: list[ItemRecord] = []
-        writes = _Writes(self._write)
+        writes = _Writes(self)
         for part in _parts(changes, CHANGES_MAX):
             answer = writes.send("POST", "queue/items/change", {"run_id": self.run_id, "changes": part})
             changed.extend(self._item(row) for row in (answer or {}).get("items") or [])
         if writes.queued is not None:
             raise writes.queued
         return changed
+
+    def _expected(self, progress: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        return {**self._only_if, **(progress or {})} or None
 
     def history(self, item_uid: str) -> list[dict[str, Any]]:
         return list(self._read(f"queue/items/{quote(item_uid, safe='')}/history").get("history") or [])
@@ -326,24 +364,29 @@ class ControlRoomQueue:
 class _Writes:
     """Varias escrituras seguidas de un mismo cambio: si una queda en el buzón, las siguientes igual se anotan (detrás
     de ella, en orden) y ``queued`` guarda el aviso para el final (las respuestas de lo que salió del buzón no se
-    conocen)."""
+    conocen). Las que van detrás de una no se esperan, salvo la que trae la respuesta de todas (``needed``)."""
 
-    def __init__(self, write: Callable[..., dict[str, Any]]) -> None:
-        self._write = write
+    def __init__(self, queue: ControlRoomQueue) -> None:
+        self._queue = queue
         self.queued: QueuedWriteError | None = None
 
-    def send(self, method: str, resource: str, body: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    def send(self, method: str, resource: str, body: dict[str, Any] | None = None, *,
+             needed: bool = False) -> dict[str, Any] | None:
+        queue = self._queue if self.queued is None or needed else self._queue.without_waiting()
         try:
-            return self._write(method, resource, body)
+            return queue._write(method, resource, body)
         except QueuedWriteError as error:
             self.queued = self.queued or error
             return None
 
 
 def _new_item(item: NewItem) -> dict[str, Any]:
-    return {"row_number": item.row_number, "key": item.key, "payload": dict(item.payload), "action": item.action,
-            "status": item.status, "tag": item.tag, "exception_code": item.exception_code,
-            "exception_detail": item.exception_detail, "personal": dict(item.personal) if item.personal else None,
+    """El ítem como lo recibe el Control Room. Sus datos van tal cual: si no caben (``payloads.PAYLOAD_MAX``), qué se
+    acorta lo decide el proceso, que es quien los va a trabajar."""
+    return {"row_number": item.row_number, "key": item.key[:KEY_MAX], "payload": dict(item.payload),
+            "action": item.action, "status": item.status, "tag": item.tag, "exception_code": item.exception_code,
+            "exception_detail": cut(item.exception_detail) or None,
+            "personal": dict(item.personal) if item.personal else None,
             "full_data": dict(item.full_data) if item.full_data else None}
 
 
@@ -354,6 +397,10 @@ def _change(item_uid: str, **fields: Any) -> dict[str, Any]:
             continue
         if name == "only_statuses":
             value = list(value)
+        elif name in _TEXTS:
+            value = cut(str(value))
+        elif name == "progress":
+            value = fit(value, PROGRESS_MAX)
         elif isinstance(value, Mapping):
             value = dict(value)
         change[name] = value

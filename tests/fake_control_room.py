@@ -24,6 +24,20 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 TOKEN = "tok-prueba-0123456789abcdefghijklmnopqrstuv"
 PREFIX = "/api/agent/v1/"
+TEXTS_MAX = {"key": 200, "detail": 10_000, "exception_detail": 10_000, "observation_detail": 10_000,
+             "manual_review": 10_000}
+KILOBYTES_MAX = {"payload": 32, "meta": 32, "progress": 8}
+
+
+def too_big(row: dict[str, Any]) -> str | None:
+    """El dato que pasa los topes del contrato, o ``None``. Con uno solo, el Control Room rechaza el envío entero."""
+    for name, most in TEXTS_MAX.items():
+        if len(row.get(name) or "") > most:
+            return name
+    for name, most in KILOBYTES_MAX.items():
+        if len(json.dumps(row.get(name) or {}, ensure_ascii=False).encode()) > most * 1024:
+            return name
+    return None
 
 
 class FakeControlRoom:
@@ -149,6 +163,9 @@ class FakeControlRoom:
     def _queue(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if body["after_hist_id"] != self.queue_hist_id:
             return 409, {"error": "watermark", "queue_hist_id": self.queue_hist_id}
+        for row in (*body["requests"], *body["items"], *body["history"]):
+            if name := too_big(row):
+                return 422, {"error": "contrato", "detail": f"{name}: supera el máximo"}
         for request in body["requests"]:
             self.requests[request["request_id"]] = request
         if body["request_ids"] is not None:

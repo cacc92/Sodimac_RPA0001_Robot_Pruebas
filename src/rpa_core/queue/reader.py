@@ -116,8 +116,12 @@ class QueueSnapshot:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def items(self, item_uids: Sequence[str]) -> list[ItemRecord]:
-        """Los ítems pedidos, en el mismo orden (los que no existen se omiten)."""
+    def items(self, item_uids: Sequence[str] | None = None) -> list[ItemRecord]:
+        """Los ítems pedidos, en el mismo orden (los que no existen se omiten); sin lista, todos."""
+        if self._ready and item_uids is None:
+            rows = self._connection.execute("SELECT * FROM queue_item WHERE queue = ? ORDER BY item_id",
+                                            (self.queue_name,)).fetchall()
+            return [_item(row) for row in rows]
         if not self._ready or not item_uids:
             return []
         found: dict[str, ItemRecord] = {}
