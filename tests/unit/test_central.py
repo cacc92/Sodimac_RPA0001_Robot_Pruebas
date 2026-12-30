@@ -28,7 +28,15 @@ from rpa_core.central import (
 )
 from rpa_core.central import outbox as central_outbox
 from rpa_core.central import queue as central_queue
-from rpa_core.queue import COMPLETED, PENDING, WORKING, DuplicateRequestError, NewItem, StaleItemError
+from rpa_core.queue import (
+    COMPLETED,
+    PENDING,
+    WORKING,
+    ClosedItemError,
+    DuplicateRequestError,
+    NewItem,
+    StaleItemError,
+)
 from tests.fake_central import FakeCentralRoom
 from tests.fake_control_room import TOKEN
 
@@ -113,6 +121,21 @@ def test_una_condicion_que_vale_para_todos_los_cambios_a_un_item(outbox: Outbox,
     assert mine.update_items([uid], event="TARDE", only_statuses=(PENDING,)) == []  # ni se mira: ya terminó
     assert queue.update_item(uid, event="NOTA").status == COMPLETED  # la cola de siempre no cambió
     assert room.events(uid) == ["CREADO", "EN_MAQUINA", "PASO", "FIN", "NOTA"] and room.events(other) == ["CREADO"]
+
+
+@pytest.mark.parametrize("durable", [True, False])
+def test_una_marca_antes_de_un_clic_vale_solo_si_el_item_sigue_abierto(outbox: Outbox, room: FakeCentralRoom,
+                                                                       durable: bool):
+    """Con el robot en dos máquinas, una persona puede cerrar el ítem mientras la otra lo trabaja."""
+    queue = queue_of(outbox)
+    request = queue.add_request(source="archivo", source_name="a.xlsx", content_sha256="h1", items=items(1))
+    uid, open_ones = f"{request.request_id}:1", (PENDING, WORKING)
+    marked = queue.update_item(uid, event="MARCA", progress={"etapa": "uno"}, only_statuses=open_ones, durable=durable)
+    assert marked.progress == {"etapa": "uno"}
+    queue.update_item(uid, event="CERRADO", status=COMPLETED)
+    with pytest.raises(ClosedItemError):
+        queue.update_item(uid, event="MARCA", progress={"etapa": "dos"}, only_statuses=open_ones, durable=durable)
+    assert room.events(uid) == ["CREADO", "MARCA", "CERRADO"] and room.c_items[uid]["progress"] == {"etapa": "uno"}
 
 
 def test_una_carga_grande_va_en_partes(outbox: Outbox, room: FakeCentralRoom, monkeypatch: pytest.MonkeyPatch):
@@ -762,6 +785,25 @@ def test_con_el_control_room_caido_una_carga_en_partes_queda_entera_en_el_buzon(
     assert room.c_items["Rfijo0001:3"]["full_data"] == {"fila": "3"}
     with pytest.raises(Exception, match="inválido"):
         queue.add_request(source="archivo", source_name="f.xlsx", content_sha256="h6", items=[], request_id="mal id")
+
+
+def test_con_el_control_room_lento_una_carga_en_partes_no_espera_por_cada_una(outbox: Outbox, room: FakeCentralRoom,
+                                                                              monkeypatch: pytest.MonkeyPatch,
+                                                                              alone: None):
+    """Lo que ya va detrás de otra parte en el buzón no trae ninguna respuesta que sirva: solo se espera por la primera
+    y por la confirmación, que dice si llegó todo."""
+    monkeypatch.setattr(central_queue, "LOAD_ITEMS", 1)
+    monkeypatch.setattr(central_outbox, "CATCH_UP_S", 0)  # contesta tan lento que no alcanza a salir lo anterior
+    outbox.later("POST", "queue/items/event", {"item_uid": "x", "event": "ANTES"})
+    waited, write = [], Outbox.write
+    monkeypatch.setattr(Outbox, "write", lambda self, method, resource, *args, **options: (
+        waited.append(resource.rsplit("/", 1)[-1]), write(self, method, resource, *args, **options))[1])
+    with pytest.raises(QueuedWriteError):
+        queue_of(outbox).add_request(source="archivo", source_name="l.xlsx", content_sha256="h12", items=items(5),
+                                     request_id="Rlento0001")
+    assert waited == ["requests", "confirm"] and outbox.pending() == 7
+    outbox.flush()
+    assert len([uid for uid in room.c_items if uid.startswith("Rlento0001")]) == 5
 
 
 def test_un_cambio_de_muchos_items_en_partes_no_pierde_ninguna(room: FakeCentralRoom, tmp_path: Path,

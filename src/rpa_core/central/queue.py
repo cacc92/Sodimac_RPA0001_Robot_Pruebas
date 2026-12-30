@@ -43,6 +43,7 @@ from rpa_core.central.outbox import Outbox
 from rpa_core.errors import ConfigurationError
 from rpa_core.queue.work_queue import (
     STATUSES,
+    ClosedItemError,
     DuplicateRequestError,
     ItemRecord,
     NewItem,
@@ -174,12 +175,12 @@ class ControlRoomQueue:
         if len(parts) <= 1:
             answer = self._write("POST", "queue/requests", {**head, "items": parts[0] if parts else []})
             return self._request(answer["request"])
-        writes = _Writes(self._write)  # si una parte queda en el buzón, las que siguen van detrás de ella
+        writes = _Writes(self)
         writes.send("POST", "queue/requests", {**head, "items": parts[0], "loading": True})
         for part in parts[1:]:
             writes.send("POST", f"queue/requests/{quote(request_id, safe='')}/items",
                         {"items": part, "actor": self.actor})
-        answer = writes.send("POST", f"queue/requests/{quote(request_id, safe='')}/confirm")
+        answer = writes.send("POST", f"queue/requests/{quote(request_id, safe='')}/confirm", needed=True)
         if answer is None:  # si la confirmación salió, todo lo anterior ya había llegado antes que ella
             raise writes.queued or QueuedWriteError("La carga quedó en el buzón")
         return self._request(answer["request"])
@@ -262,7 +263,7 @@ class ControlRoomQueue:
                     add_attempt: bool = False, reset_attempts: bool = False, observation_code: str | None = None,
                     observation_detail: str | None = None, clear_codes: bool = False,
                     personal: Mapping[str, str] | None = None, full_data: Mapping[str, Any] | None = None,
-                    durable: bool = True) -> ItemRecord:
+                    only_statuses: Collection[str] | None = None, durable: bool = True) -> ItemRecord:
         """Como ``WorkQueue.update_item``. Con ``durable=False`` no pasa por el buzón (una marca antes de un clic
         irreversible: si el Control Room no responde en un par de minutos, no cambió nada y
         ``ControlRoomUnavailableError``)."""
@@ -271,12 +272,14 @@ class ControlRoomQueue:
                          actor=actor or self.actor, expect_progress=self._expected(expect_progress),
                          add_attempt=add_attempt, reset_attempts=reset_attempts, observation_code=observation_code,
                          observation_detail=observation_detail, clear_codes=clear_codes, personal=personal,
-                         full_data=full_data)
+                         full_data=full_data, only_statuses=only_statuses)
         answer = self._write("POST", "queue/items/change", {"run_id": self.run_id, "changes": [change]},
                              durable=durable)
         changed = answer.get("items") or []
         if changed:
             return self._item(changed[0])
+        if only_statuses is not None:  # el Control Room lo deja igual y no lo devuelve
+            raise ClosedItemError(f"El ítem {item_uid} ya no está {' ni '.join(only_statuses)}")
         current = self.item(item_uid)
         if current is None:  # pragma: no cover - el Control Room acaba de responder por él
             raise ConfigurationError(f"No existe el ítem {item_uid} en la cola {self.queue_name}")
@@ -311,7 +314,7 @@ class ControlRoomQueue:
                     full_data=each(full_data, uid))
             for uid in dict.fromkeys(item_uids)]
         changed: list[ItemRecord] = []
-        writes = _Writes(self._write)
+        writes = _Writes(self)
         for part in _parts(changes, CHANGES_MAX):
             answer = writes.send("POST", "queue/items/change", {"run_id": self.run_id, "changes": part})
             changed.extend(self._item(row) for row in (answer or {}).get("items") or [])
@@ -361,15 +364,17 @@ class ControlRoomQueue:
 class _Writes:
     """Varias escrituras seguidas de un mismo cambio: si una queda en el buzón, las siguientes igual se anotan (detrás
     de ella, en orden) y ``queued`` guarda el aviso para el final (las respuestas de lo que salió del buzón no se
-    conocen)."""
+    conocen). Las que van detrás de una no se esperan, salvo la que trae la respuesta de todas (``needed``)."""
 
-    def __init__(self, write: Callable[..., dict[str, Any]]) -> None:
-        self._write = write
+    def __init__(self, queue: ControlRoomQueue) -> None:
+        self._queue = queue
         self.queued: QueuedWriteError | None = None
 
-    def send(self, method: str, resource: str, body: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    def send(self, method: str, resource: str, body: dict[str, Any] | None = None, *,
+             needed: bool = False) -> dict[str, Any] | None:
+        queue = self._queue if self.queued is None or needed else self._queue.without_waiting()
         try:
-            return self._write(method, resource, body)
+            return queue._write(method, resource, body)
         except QueuedWriteError as error:
             self.queued = self.queued or error
             return None

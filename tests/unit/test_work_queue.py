@@ -13,6 +13,7 @@ from rpa_core.queue import (
     EXCEPTION,
     PENDING,
     WORKING,
+    ClosedItemError,
     DuplicateRequestError,
     NewItem,
     QueueReader,
@@ -129,6 +130,18 @@ def test_actualizar_solo_si_el_avance_no_cambio(tmp_path, clock):
     with pytest.raises(StaleItemError):
         queue.update_item(uid, event="TOMA", progress={"etapa": "grabando"}, expect_progress={"etapa": None})
     assert [entry["event"] for entry in queue.history(uid)] == ["CREADO", "TOMA"]
+
+
+def test_actualizar_solo_si_el_item_sigue_abierto(tmp_path, clock):
+    queue = _queue(tmp_path, clock)
+    _, (item, *_rest) = _three(queue)
+    open_ones = (PENDING, "Procesando")
+    assert queue.update_item(item.item_uid, event="TOMA", only_statuses=open_ones).status == PENDING
+    queue.update_item(item.item_uid, event="CERRADO", status=EXCEPTION)
+    with pytest.raises(ClosedItemError, match="ya no está Pendiente ni Procesando"):  # también es un StaleItemError
+        queue.update_item(item.item_uid, event="TOMA", progress={"etapa": "grabando"}, only_statuses=open_ones)
+    assert queue.item(item.item_uid).progress == {}
+    assert [entry["event"] for entry in queue.history(item.item_uid)] == ["CREADO", "TOMA", "CERRADO"]
 
 
 def _three(queue):

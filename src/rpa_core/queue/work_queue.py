@@ -122,6 +122,12 @@ class StaleItemError(RpaError):
     code = "ITEM_CAMBIADO"
 
 
+class ClosedItemError(StaleItemError):
+    """El ítem ya no está en un estado en que se trabaje: por ejemplo, una persona lo cerró en el Control Room."""
+
+    code = "ITEM_CERRADO"
+
+
 class DuplicateRequestError(RpaError):
     """Ya existe una solicitud con el mismo contenido en la cola."""
 
@@ -386,6 +392,7 @@ class WorkQueue:
         observation_code: str | None = None,
         observation_detail: str | None = None,
         clear_codes: bool = False,
+        only_statuses: Collection[str] | None = None,
         durable: bool = True,
     ) -> ItemRecord:
         """Actualiza el ítem y anota el evento en su bitácora, todo en una sola transacción.
@@ -396,7 +403,8 @@ class WorkQueue:
         ``progress`` se combina con el avance que ya tenía (las claves con ``None`` se borran). Al
         pasar a Completado o No Completado se registra el término. Con ``expect_progress``, solo
         actualiza si el avance guardado tiene esos valores (``None`` = la clave no existe); si no,
-        levanta ``StaleItemError`` sin cambiar nada. Así dos ejecuciones no toman el mismo paso.
+        levanta ``StaleItemError`` sin cambiar nada. Así dos ejecuciones no toman el mismo paso. Con
+        ``only_statuses``, solo si el ítem está en uno de esos estados; si no, ``ClosedItemError``.
         ``reset_attempts`` deja los intentos en 0 (por ejemplo, al reintentar desde el Control Room).
         ``observation_code`` y ``observation_detail`` dejan una observación (solo en un Completado: «Completado con
         observaciones»); ``clear_codes`` borra antes la excepción y la observación que tenía. Al dejar de ser
@@ -406,6 +414,9 @@ class WorkQueue:
         now = to_iso(self._clock.now())
         with self._transaction() as connection:
             row = self._locked_row(connection, item_uid)
+            if only_statuses is not None and row["status"] not in only_statuses:
+                raise ClosedItemError(f"El ítem {item_uid} ya no está {' ni '.join(only_statuses)}",
+                                      detail=f"está {row['status']}")
             merged = json.loads(row["progress_json"] or "{}")
             for key, expected in (expect_progress or {}).items():
                 if merged.get(key) != expected:
