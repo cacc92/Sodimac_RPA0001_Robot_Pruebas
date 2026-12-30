@@ -8,6 +8,11 @@
 3. Con la cola allá, sube lo que solo está en la máquina (los ganchos de cada robot: por ejemplo, sus archivos o los
    datos completos de los ítems; repetirlos no cambia nada) y renombra las bases viejas a ``<nombre>.migrada-AAAAMMDD``
    como respaldo. A los 30 días las borra.
+
+Mientras espera pasar, la base no se toca: una ejecución de la versión anterior puede estar usándola, y el respaldo
+tiene que servirle a esa versión. Si la cola ya vive allá y en la máquina aparece otra con solicitudes que el Control
+Room no tiene (alguien volvió a una versión anterior y siguió trabajando), tampoco: el agente lo dice y la deja donde
+está.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from rpa_core.agent.client import ControlRoomAnswerError, ControlRoomClient
 from rpa_core.locks import single_instance
@@ -51,6 +57,9 @@ class Adoption:
     """Otras bases del robot que dejan de usarse (por ejemplo, ``personales.db``)."""
     clock: Clock = field(default_factory=SystemClock)
     lock: Callable[..., AbstractContextManager[None]] = single_instance
+    stranded: str | None = None
+    """Por qué quedó en la máquina una cola que no está en el Control Room (``None``: no quedó ninguna). El agente lo
+    dice en su latido: alguien tiene que decidir qué hacer con esos casos."""
 
     def state(self) -> dict[str, Any] | None:
         """El estado de la cola en el Control Room, o ``None`` si es un Control Room anterior (no conoce la ruta)."""
@@ -76,6 +85,14 @@ class Adoption:
                     up_to, db_id = self._mark()
                 self.client.call("POST", "queue/adopt", {"up_to_hist_id": up_to, "db_id": db_id})
                 log.info("La cola pasó al Control Room: desde ahora el robot la lee y la escribe allá")
+        elif unknown := self._unknown():
+            self.stranded = (f"En esta máquina hay una cola con {len(unknown)} solicitud(es) que el Control Room no"
+                             f" tiene ({', '.join(unknown[:5])}{'…' if len(unknown) > 5 else ''}): la creó una versión"
+                             f" anterior del robot después de pasar la cola. No se trabajan y quedaron en"
+                             f" {self.queue_db.name}, sin tocar.")
+            log.error("%s", self.stranded)
+            self.cleanup()
+            return True
         leftovers = [path for path in (self.queue_db, self.control_db, *self.retire) if path.is_file()]
         if leftovers:
             for hook in self.hooks:
@@ -86,6 +103,28 @@ class Adoption:
                      ", ".join(path.name for path in leftovers))
         self.cleanup()
         return True
+
+    def _unknown(self) -> list[str]:
+        """Las solicitudes de la base de la máquina que el Control Room no tiene, cuando la cola ya vive allá.
+
+        Una base que solo faltaba renombrar (el paso se cortó justo ahí) las tiene todas allá. Si falta alguna, es otra
+        base: la creó una versión anterior del robot, a la que se volvió después del paso."""
+        if not self.queue_db.is_file():
+            return []
+        try:
+            with QueueReader(self.queue_db, self.queue_name).snapshot() as snapshot:
+                requests = snapshot.requests()
+        except QueueNotFoundError:
+            return []
+        return [request.request_ref for request in requests if not self._known(request.request_id)]
+
+    def _known(self, request_id: str) -> bool:
+        try:
+            return bool(self.client.call("GET", f"queue/requests/{quote(request_id, safe='')}").get("request"))
+        except ControlRoomAnswerError as error:
+            if error.status == 404:
+                return False
+            raise
 
     def _mark(self) -> tuple[int, str | None]:
         try:

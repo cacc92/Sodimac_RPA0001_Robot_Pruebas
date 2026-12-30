@@ -66,7 +66,7 @@ if TYPE_CHECKING:  # el paso de la cola usa el cliente del agente: importarlo aq
 
 log = logging.getLogger(__name__)
 
-AGENT_VERSION = "3.0.1"
+AGENT_VERSION = "3.1.0"
 AUTH_RETRY_S = 300
 """Con 401/403 el agente reintenta cada 5 min: alguien debe corregir la credencial o reactivar el robot."""
 MAX_BACKOFF_S = 300
@@ -223,6 +223,10 @@ class Agent:
         """La cola en el Control Room para aplicar un comando (``actor``, ``command_id``)."""
         self.central = False
         """Si la cola ya vive en el Control Room: entonces el ciclo es solo el latido, sin copia ni plazos."""
+        self._stays = False
+        """Si la cola se queda en la máquina, porque el Control Room es anterior y no la recibe. Mientras espera pasar,
+        su base no se toca ni para los plazos de los datos personales: la cambiarían a un formato que la versión
+        anterior del robot, que puede estar trabajando con ella, no abre."""
         self._send_config = True
         """Si el próximo latido lleva la declaración completa de la configuración (el primero, o si el Control Room la
         pidió con ``send_config``)."""
@@ -237,7 +241,9 @@ class Agent:
         if not self.central and self.adoption is not None:
             self._adopt()
         if self.central:
-            self._after_heartbeat(self.client.heartbeat(self._heartbeat({"paused": False, "queue_ok": True})))
+            stranded = self.adoption.stranded if self.adoption is not None else None
+            state = {"paused": False, "queue_ok": stranded is None, **({"error": stranded} if stranded else {})}
+            self._after_heartbeat(self.client.heartbeat(self._heartbeat(state)))
             return CycleResult(central=True)
         return self.copy_cycle()
 
@@ -255,6 +261,7 @@ class Agent:
         except Exception:
             log.exception("No se pudo pasar la cola al Control Room (se reintenta)")
             return
+        self._stays = not central
         if central:
             self.central = True
             self.control = None  # los plazos de los datos personales los aplica el Control Room
@@ -272,7 +279,8 @@ class Agent:
         runs_mark = str(ack.get("runs_updated_at") or "")
         result.queue_hist_id, result.runs_updated_at = queue_mark, runs_mark
         result.queue_ok = queue_ok
-        result.retention = self._personal_data(ack.get("personal_data"), queue_ok)
+        if self.adoption is None or self._stays:
+            result.retention = self._personal_data(ack.get("personal_data"), queue_ok)
         if queue_ok:
             self._sync_queue(queue_mark, result)
         self._sync_runs(runs_mark, result)

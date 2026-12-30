@@ -102,7 +102,7 @@ def test_el_latido_lleva_el_estado_del_robot_con_el_formato_del_contrato(robot, 
 
     (beat,) = room.heartbeats
     assert set(beat) == {"agent", "process", "state", "sent_at"}
-    assert beat["agent"] == {"version": "3.0.1", "host": HOST, "pid": 4321, "started_at": "2026-11-19T12:00:00Z"}
+    assert beat["agent"] == {"version": "3.1.0", "host": HOST, "pid": 4321, "started_at": "2026-11-19T12:00:00Z"}
     assert beat["process"] == {"code": "RPA00166", "name": "Carga Promociones Pangui", "queue": QUEUE,
                                "version": "0.1.0"}
     state = beat["state"]
