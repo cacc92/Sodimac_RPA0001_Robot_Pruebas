@@ -42,8 +42,9 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
   funciones de `WorkQueue`, más `take_next`; `without_waiting`, que avisa sin esperar; y `only_if`, cuyos cambios valen
   solo si el ítem sigue como se dijo), el buzón `Outbox` (lo entrega otro hilo, que cede el turno a quien espera una
   respuesta), `CentralRuns`, `ControlRoomLogHandler` (también la consola de cada ejecución, logger `consola`) y
-  `Adoption` (el paso de la cola, que hace el agente). No conoce al proceso: `tests/unit/test_architecture.py` lo
-  revisa.
+  `Adoption` (el paso de la cola, que hace el agente; mientras espera, nadie toca la base, y una cola que aparece
+  después del paso con solicitudes desconocidas se avisa, no se guarda como pasada: `stranded`). No conoce al proceso:
+  `tests/unit/test_architecture.py` lo revisa.
 - `src/rpa0001/`: el proceso.
   - `settings.py`: la conexión de la línea de arranque, sus variables (`DECLARATION`: la simulación, con los valores
     del código, y la credencial opcional ficticia `SISTEMA_FICTICIO`) y las carpetas de trabajo, las de la carpeta
@@ -57,7 +58,7 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
     intentos) y sus comandos (`change_status`, «Cambiar estado», es del Control Room: lo aplica el agente con las
     reglas generales de `rpa_core/agent/status_change.py` y este robot solo pone sus Tags; y los de antes:
     reintentar, cerrar ítem o solicitud).
-  - `cli.py`: `cargar`, `cola`, `procesar`, `ejecutar`, `agente` y `secrets`.
+  - `cli.py`: `cargar`, `cola`, `procesar`, `ejecutar` y `agente`; todos necesitan la línea de arranque.
 
 ## Contratos con otros repos
 
@@ -77,7 +78,9 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 ```powershell
 .venv\Scripts\python -m pytest
 .venv\Scripts\python -m ruff check src tests
-.venv\Scripts\python -m rpa0001 ejecutar --rapido --negocio 10 --sistema 20 --revision 5
 ```
+
+El robot se ejecuta desde el Control Room («Ejecutar ahora»), con su agente de escritorio: a mano, desde una consola, no
+parte. Las fallas y demoras que simula se cambian en sus «Variables» (`PORCENTAJE_…`, `SEGUNDOS_…`).
 
 En macOS: `.venv/bin/python` y el candado de instancia única no funciona (usa `msvcrt`).

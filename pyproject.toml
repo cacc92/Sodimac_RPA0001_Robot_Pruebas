@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rpa-pruebas"
-version = "0.2.1"
+version = "0.3.0"
 description = "RPA0001 Robot de pruebas: carga una cola ficticia y completa sus ítems, sin tocar ningún sistema real"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -30,9 +30,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
-markers = [
-    "credman: escribe y borra una credencial de prueba en el Administrador de credenciales de Windows",
-]
 
 [tool.ruff]
 line-length = 120

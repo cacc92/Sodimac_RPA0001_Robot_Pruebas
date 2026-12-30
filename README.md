@@ -25,8 +25,9 @@ py -3.12 -m venv .venv
 
 Desde el agente 3.0.0 (Control Room 0.16.0) el robot se inicia desde el agente de escritorio, que le entrega por su
 entrada estándar la dirección del Control Room, su token y, en una ejecución, quién la pidió, sus tareas y sus
-credenciales. No lee archivos de configuración ni el entorno: iniciado a mano desde una consola, termina con un
-mensaje que lo explica. Los comandos son:
+credenciales (desde el agente 3.1.0, con la fecha en que se guardó cada clave: `Credential.changed_at`, que usa el
+RPA00166 para volver a ingresar después de un rechazo). No lee archivos de configuración ni el entorno: iniciado a
+mano desde una consola, termina con un mensaje que lo explica. Los comandos son:
 
 ```powershell
 .venv\Scripts\python -m rpa0001 cargar --items 20          # una solicitud con 20 ítems ficticios
@@ -106,12 +107,15 @@ quedan No Completado con EX-N01 y el motivo «Excepción prevista por la prueba�
 ## La cola vive en el Control Room
 
 Desde el agente de los robots 2.0.0, la cola, las ejecuciones, la pausa y el registro técnico viven en el Control Room
-(su ADR 0003): `cargar`, `cola`, `ejecutar` y `procesar` hablan con él (`rpa_core.central`), y sin él no se trabaja.
+(su ADR 0003): `cargar`, `cola`, `ejecutar` y `procesar` hablan con él (`rpa_core.central`), y sin él no se trabaja. Al
+partir piden ahí sus variables; si no responde, insisten dos veces en 4 segundos (agente 3.1.0).
 
 - **El paso es automático.** Al partir, el agente pregunta si la cola ya vive en el Control Room. Si no, con el
   candado del trabajo tomado manda lo último de su copia y pide que la adopte; después renombra `runtime\rpa0001.db` y
   `runtime\control.db` a `<nombre>.migrada-AAAAMMDD` y las borra a los 30 días. Con un Control Room anterior (no
-  conoce la cola central), sigue mandando la copia como antes.
+  conoce la cola central), sigue mandando la copia como antes. Mientras espera pasar no toca la base; y si la cola ya
+  vive allá y en la máquina aparece otra con solicitudes que el Control Room no tiene (alguien volvió a una versión
+  anterior), la deja donde está y lo dice en la página del robot (agente 3.1.0).
 - **Cada ítem se toma con préstamo** (`take_next`): dos ejecuciones nunca reciben el mismo, y si la ejecución muere, el
   Control Room lo devuelve a Pendiente solo. Una ejecución a la vez, en cualquier máquina. Si el Control Room no responde
   al tomar el siguiente, lo espera unos 2 minutos antes de detenerse (agente 3.0.1): un reinicio no corta la ejecución.
