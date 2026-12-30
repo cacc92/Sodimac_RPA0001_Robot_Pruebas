@@ -189,5 +189,7 @@ Control Room no responda), una carga o un cambio de muchos ítems queda entero e
 propio de cada ítem (detalle, avance, datos personales y completos) y parte por tamaño, y `take_next` toma solo entre
 los ítems que elige el proceso (`item_uids`, también en revisión manual si se pide esa fila: RPA00166). Con
 `ControlRoomQueue.without_waiting()` (agente 3.0.1) un robot avisa lo que ya hizo sin esperar la respuesta y sin
-cortarse si el Control Room la rechaza: así conectarlo no cambia cómo trabaja (RPA0002 y RPA00166). `src\rpa0001`
-es el proceso. Las pruebas usan un Control Room falso con la cola central (`tests/fake_central.py`).
+cortarse si el Control Room la rechaza: así conectarlo no cambia cómo trabaja (RPA0002 y RPA00166). Con
+`ControlRoomQueue.only_if(...)` sus avisos valen solo mientras el ítem siga como se dijo: uno que sale tarde del buzón
+no cambia un ítem que ya tomó otra máquina (RPA00166). `src\rpa0001` es el proceso. Las pruebas usan un Control Room
+falso con la cola central (`tests/fake_central.py`).

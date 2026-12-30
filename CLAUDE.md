@@ -39,8 +39,9 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 - `src/rpa_core/`: framework copiado de RPA00166 (cola SQLite, registro de ejecuciones y pausa en `runs.py`,
   agente del Control Room en `agent/`, candado, la línea de arranque en `bootstrap.py`, la declaración de su
   configuración en `settings.py` y logs). `central/` es la cola en el Control Room: `ControlRoomQueue` (las mismas
-  funciones de `WorkQueue`, más `take_next` y `without_waiting`, que avisa sin esperar), el buzón `Outbox` (lo entrega
-  otro hilo), `CentralRuns`, `ControlRoomLogHandler` (también la consola de cada ejecución, logger `consola`) y
+  funciones de `WorkQueue`, más `take_next`; `without_waiting`, que avisa sin esperar; y `only_if`, cuyos cambios valen
+  solo si el ítem sigue como se dijo), el buzón `Outbox` (lo entrega otro hilo, que cede el turno a quien espera una
+  respuesta), `CentralRuns`, `ControlRoomLogHandler` (también la consola de cada ejecución, logger `consola`) y
   `Adoption` (el paso de la cola, que hace el agente). No conoce al proceso: `tests/unit/test_architecture.py` lo
   revisa.
 - `src/rpa0001/`: el proceso.
