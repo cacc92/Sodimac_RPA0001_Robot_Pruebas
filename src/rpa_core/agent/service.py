@@ -237,8 +237,9 @@ class Agent:
         """Un ciclo completo. Las fallas del Control Room salen como ``ControlRoomError``.
 
         Con un paso pendiente (``adoption``), primero intenta pasar la cola al Control Room; si ya vive allá, el ciclo
-        es solo el latido. Si no, manda la copia como siempre (``copy_cycle``)."""
-        if not self.central and self.adoption is not None:
+        es solo el latido. Si no, manda la copia como siempre (``copy_cycle``). Mientras quede otra cola en la máquina
+        (``stranded``) la mira de nuevo cada vez: apenas alguien la saca, el aviso se va solo."""
+        if self.adoption is not None and (not self.central or self.adoption.stranded):
             self._adopt()
         if self.central:
             stranded = self.adoption.stranded if self.adoption is not None else None

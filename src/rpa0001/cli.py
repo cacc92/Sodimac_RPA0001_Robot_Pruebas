@@ -53,6 +53,7 @@ from rpa_core.central import (
     NotCentralError,
     RobotPausedError,
     RunBusyError,
+    queue_left_here,
 )
 from rpa_core.cli import (
     EXIT_BAD_INPUT,
@@ -352,6 +353,9 @@ def _work_with(args: argparse.Namespace, center: control_room.Center, *, command
                tasks: tuple[str, ...] | None, settings: Settings) -> int:
     center.outbox.flush()  # lo que quedó en el buzón sale antes que todo lo nuevo
     try:
+        if left := queue_left_here(center.client, settings.queue_db, control_room.QUEUE_NAME):
+            print(mask(left))
+            return EXIT_ERROR
         run = RunLog(center, command, _origin(args, settings))
     except RobotPausedError as paused:
         print(f"{_pause_message(paused.pause)} No se trabaja hasta que se reanude.")

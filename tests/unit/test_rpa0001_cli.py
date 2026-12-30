@@ -12,8 +12,8 @@ from typing import Any
 import pytest
 
 from rpa0001.cli import PLANNED_DETAIL, main
-from rpa0001.loader import RUT
-from rpa_core.queue import COMPLETED, EXCEPTION, PENDING, WORKING
+from rpa0001.loader import QUEUE_NAME, RUT
+from rpa_core.queue import COMPLETED, EXCEPTION, PENDING, WORKING, NewItem, WorkQueue
 from tests.fake_central import FakeCentralRoom
 from tests.rpa0001_support import TEST_VARIABLES, start_line
 
@@ -47,6 +47,22 @@ def run(config: Launch, *args: str) -> int:
 
 def runs_of(room: FakeCentralRoom) -> list[dict]:
     return list(room.c_runs.values())
+
+
+def test_con_otra_cola_en_la_maquina_no_trabaja(config: Launch, room: FakeCentralRoom, tmp_path: Path, capsys):
+    """La usó una versión anterior después del paso: el Control Room no sabe lo que hizo, y se haría dos veces."""
+    assert run(config, "cargar", "--items", "2") == 0
+    (tmp_path / "runtime").mkdir(exist_ok=True)
+    left = WorkQueue(tmp_path / "runtime" / "rpa0001.db", QUEUE_NAME)
+    left.add_request(source="archivo", source_name="otra.xlsx", content_sha256="h1",
+                     items=[NewItem(row_number=1, key="K1", payload={})])
+    capsys.readouterr()
+    assert run(config, "ejecutar", "--sin-cargar") == 1
+    assert "En esta máquina hay otra cola, en rpa0001.db" in capsys.readouterr().out
+    assert runs_of(room) == [] and {item["status"] for item in room.c_items.values()} == {PENDING}  # ni se registró
+    (tmp_path / "runtime" / "rpa0001.db").unlink()
+    assert run(config, "ejecutar", "--sin-cargar") == 0
+    assert {item["status"] for item in room.c_items.values()} == {COMPLETED}
 
 
 def test_cargar_y_ejecutar_dejan_la_cola_completa_y_el_registro(config: Launch, room: FakeCentralRoom, capsys):

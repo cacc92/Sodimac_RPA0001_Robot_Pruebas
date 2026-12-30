@@ -50,6 +50,8 @@ class FakeCentralRoom(FakeControlRoom):
         self.central = central
         self.supported = supported
         """``False``: un Control Room anterior (no conoce ``/queue/state``)."""
+        self.tells_db = True
+        """``False``: uno anterior a la 0.30.0, que no dice de qué base vino su cola."""
         self.down = False
         self.commit_then_fail = 0
         self.paused: dict[str, Any] | None = None
@@ -147,7 +149,9 @@ class FakeCentralRoom(FakeControlRoom):
             if not self.supported:
                 return _error(404, "no_existe")
             return 200, {"central": self.central, "central_since": NOW if self.central else None,
-                         "queue_hist_id": self.queue_hist_id, "paused": self.paused is not None,
+                         "queue_hist_id": self.queue_hist_id,
+                         **({"queue_db_id": self.queue_db_id} if self.tells_db else {}),
+                         "paused": self.paused is not None,
                          "pause": self.paused, "max_attempts": 3, "lease_minutes": 15}
         if resource == "queue/adopt":
             if body["up_to_hist_id"] != self.queue_hist_id:
