@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import ssl
 import urllib.error
@@ -178,7 +179,7 @@ class ControlRoomClient:
                 answer = response.read()
         except urllib.error.HTTPError as error:
             raise _http_error(name, error) from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as error:
             reason = getattr(error, "reason", error)
             raise ControlRoomUnavailableError(f"El Control Room no responde ({name})",
                                               detail=mask(str(reason))) from None
@@ -225,7 +226,7 @@ def _tls_context(verify: bool, ca_bundle: Path | None) -> ssl.SSLContext:
 def _http_error(resource: str, error: urllib.error.HTTPError) -> ControlRoomError:
     try:
         raw = error.read()
-    except OSError:
+    except (OSError, http.client.HTTPException):
         raw = b""
     body: dict[str, Any] = {}
     try:

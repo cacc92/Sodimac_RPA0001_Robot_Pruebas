@@ -14,6 +14,19 @@ class QueuedWriteError(ControlRoomUnavailableError):
 
     code = "CONTROL_ROOM_BUZON"
 
+    def __init__(self, message: str, *, detail: str | None = None, filed: bool = True) -> None:
+        super().__init__(message, detail=detail)
+        self.filed = filed
+        """Si quedó en el archivo del buzón. Si el archivo falló, está solo en memoria: se pierde si el equipo se apaga,
+        así que no sirve de marca antes de un paso que no se puede repetir."""
+
+
+class SentLaterError(QueuedWriteError):
+    """No es una falla: el aviso quedó en el buzón y lo entrega otro hilo, sin que nadie espere su respuesta
+    (``ControlRoomQueue.without_waiting``)."""
+
+    code = "CONTROL_ROOM_AVISO"
+
 
 class NotCentralError(ConfigurationError):
     """La cola de este robot todavía vive en su máquina: el agente tiene que pasarla al Control Room."""

@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from tests.fake_control_room import PREFIX, TOKEN, FakeControlRoom
+from tests.fake_control_room import PREFIX, TOKEN, FakeControlRoom, too_big
 
 PENDING, WORKING, COMPLETED, EXCEPTION = "Pendiente", "Procesando", "Completado", "No Completado"
 STATUSES = (PENDING, WORKING, COMPLETED, EXCEPTION)
@@ -125,6 +125,8 @@ class FakeCentralRoom(FakeControlRoom):
                 status, answer, _ = forced.pop(0)
                 return status, answer
             key = headers.get("idempotency-key")
+            if key and len(key) > 64:
+                return _error(422, "clave", "tiene que ser un texto de hasta 64 caracteres")
             if key and key in self.writes:
                 return self.writes[key]
             status, answer = self._route(method, resource, query, body)
@@ -152,7 +154,11 @@ class FakeCentralRoom(FakeControlRoom):
                 return _error(409, "copia_incompleta", queue_hist_id=self.queue_hist_id)
             self.adopted.append(body)
             self.central = True
-            for request_id, copied in self.requests.items():  # la copia pasa a ser la cola (sus solicitudes)
+            for uid, copied in self.items.items():  # la copia pasa a ser la cola
+                self._ids += 1
+                self.c_items.setdefault(uid, {**copied, "progress": dict(copied.get("progress") or {}), "lease": None,
+                                              "item_id": self._ids, "full_data": None, "personal_cleared_at": None})
+            for request_id, copied in self.requests.items():
                 self.c_requests.setdefault(request_id, {
                     "request_id": request_id, "request_ref": copied.get("request_ref"),
                     "source": copied.get("source"), "source_name": copied.get("source_name"),
@@ -258,6 +264,8 @@ class FakeCentralRoom(FakeControlRoom):
     def _create(self, body: dict[str, Any]) -> tuple[int, Any]:
         if body["request_id"] in self.c_requests:
             return _error(422, "cambio_invalido", "ya existe")
+        if any(too_big(row) for row in (body, *(body.get("items") or []))):
+            return _error(422, "datos_invalidos", "supera el máximo")
         if body.get("reject_duplicate") and body.get("content_sha256"):
             same = [row for row in self.c_requests.values() if row["content_sha256"] == body["content_sha256"]]
             if same:
@@ -332,6 +340,8 @@ class FakeCentralRoom(FakeControlRoom):
             status = change.get("status") or item["status"]
             if change.get("observation_code") and status != COMPLETED:
                 return _error(422, "cambio_invalido")
+            if too_big(change) or too_big({"progress": {**item["progress"], **(change.get("progress") or {})}}):
+                return _error(422, "cambio_invalido", "supera el máximo")
             planned.append((item, change, status))
         changed = []
         live = run_id in self.c_runs and self.c_runs[run_id]["status"] == "EN_CURSO" and run_id not in self.ended

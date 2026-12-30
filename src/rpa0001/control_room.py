@@ -271,5 +271,6 @@ class Center:
         return ControlRoomQueue(self.client, QUEUE_NAME, outbox=self.outbox, actor=actor, run_id=run_id)
 
     def close(self) -> None:
+        self.outbox.close()
         logging.getLogger().removeHandler(self.log_handler)
         self.log_handler.close()

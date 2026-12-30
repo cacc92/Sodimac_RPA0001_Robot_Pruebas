@@ -66,7 +66,7 @@ if TYPE_CHECKING:  # el paso de la cola usa el cliente del agente: importarlo aq
 
 log = logging.getLogger(__name__)
 
-AGENT_VERSION = "3.0.0"
+AGENT_VERSION = "3.0.1"
 AUTH_RETRY_S = 300
 """Con 401/403 el agente reintenta cada 5 min: alguien debe corregir la credencial o reactivar el robot."""
 MAX_BACKOFF_S = 300

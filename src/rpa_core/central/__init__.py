@@ -15,6 +15,7 @@ from rpa_core.central.errors import (
     RobotPausedError,
     RunBusyError,
     RunEndedError,
+    SentLaterError,
 )
 from rpa_core.central.logs import ControlRoomLogHandler
 from rpa_core.central.outbox import Outbox
@@ -33,4 +34,5 @@ __all__ = [
     "RobotPausedError",
     "RunBusyError",
     "RunEndedError",
+    "SentLaterError",
 ]
