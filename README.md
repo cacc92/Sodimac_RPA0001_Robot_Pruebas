@@ -119,8 +119,9 @@ Desde el agente de los robots 2.0.0, la cola, las ejecuciones, la pausa y el reg
 - **El buzón** (`runtime\buzon.db`, y `runtime\buzon-agente.db` del agente) guarda lo que el Control Room no recibió
   (por ejemplo, el resultado de un ítem durante un corte de red) y lo entrega apenas responde, en orden y una sola
   vez. En operación normal está vacío. Desde el agente 3.0.1 lo entrega otro hilo: con el Control Room colgado, el
-  trabajo lo espera a lo más una vez (unos 20 segundos) y sigue, y el avance de la ejecución no se espera nunca. Al
-  terminar, ya sin trabajo que demorar, el cierre de la ejecución insiste una vez más con todo lo que quede.
+  trabajo lo espera a lo más una vez (unos 20 segundos) y sigue. Si contesta, pero muy lento, un cambio del que
+  necesita la respuesta espera a que salgan los anteriores, hasta un minuto. El avance de la ejecución no se espera
+  nunca. Al terminar, ya sin trabajo que demorar, el cierre de la ejecución insiste una vez más con todo lo que quede.
 - **El registro técnico** también llega al Control Room, en lotes de pocos segundos; `logs\` sigue igual. Desde el agente
   2.1.0, lo que la ejecución muestra en la consola (cada solicitud cargada, el resultado de cada ítem, el resumen
   final) también va a su registro, línea por línea y sin secretos, con el logger `consola`: en la pestaña «Registro» de
