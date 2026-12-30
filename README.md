@@ -113,9 +113,13 @@ partir piden ahí sus variables; si no responde, insisten dos veces en 4 segundo
 - **El paso es automático.** Al partir, el agente pregunta si la cola ya vive en el Control Room. Si no, con el
   candado del trabajo tomado manda lo último de su copia y pide que la adopte; después renombra `runtime\rpa0001.db` y
   `runtime\control.db` a `<nombre>.migrada-AAAAMMDD` y las borra a los 30 días. Con un Control Room anterior (no
-  conoce la cola central), sigue mandando la copia como antes. Mientras espera pasar no toca la base; y si la cola ya
-  vive allá y en la máquina aparece otra con solicitudes que el Control Room no tiene (alguien volvió a una versión
-  anterior), la deja donde está y lo dice en la página del robot (agente 3.1.0).
+  conoce la cola central), sigue mandando la copia como antes. Mientras espera pasar no toca la base.
+- **Con otra cola en la máquina no se trabaja** (agente 3.1.0). Si la cola ya vive en el Control Room y en `runtime\`
+  hay una base que no es la que pasó, la usó una versión anterior después del paso: lo que hizo con ella no está allá,
+  donde esos ítems siguen Pendiente, y el robot los haría de nuevo. El agente la deja donde está y lo dice en la página
+  del robot, y `ejecutar` y `procesar` terminan con código 1 sin registrar la ejecución (`queue_left_here`). Una persona
+  decide cuál vale: la de la máquina, eliminando el robot en el Control Room con su cola y conectándolo de nuevo; o la
+  del Control Room, sacando la base de la carpeta. El aviso se va solo.
 - **Cada ítem se toma con préstamo** (`take_next`): dos ejecuciones nunca reciben el mismo, y si la ejecución muere, el
   Control Room lo devuelve a Pendiente solo. Una ejecución a la vez, en cualquier máquina. Si el Control Room no responde
   al tomar el siguiente, lo espera unos 2 minutos antes de detenerse (agente 3.0.1): un reinicio no corta la ejecución.

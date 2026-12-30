@@ -42,8 +42,9 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
   funciones de `WorkQueue`, más `take_next`; `without_waiting`, que avisa sin esperar; y `only_if`, cuyos cambios valen
   solo si el ítem sigue como se dijo), el buzón `Outbox` (lo entrega otro hilo, que cede el turno a quien espera una
   respuesta), `CentralRuns`, `ControlRoomLogHandler` (también la consola de cada ejecución, logger `consola`) y
-  `Adoption` (el paso de la cola, que hace el agente; mientras espera, nadie toca la base, y una cola que aparece
-  después del paso con solicitudes desconocidas se avisa, no se guarda como pasada: `stranded`). No conoce al proceso:
+  `Adoption` (el paso de la cola, que hace el agente; mientras espera, nadie toca la base) y `queue_left_here` (después
+  del paso, una base que no es la que pasó: la usó una versión anterior y lo que hizo se haría otra vez; el agente lo
+  avisa con `stranded` y cada robot lo pregunta antes de registrar una ejecución y no trabaja). No conoce al proceso:
   `tests/unit/test_architecture.py` lo revisa.
 - `src/rpa0001/`: el proceso.
   - `settings.py`: la conexión de la línea de arranque, sus variables (`DECLARATION`: la simulación, con los valores
