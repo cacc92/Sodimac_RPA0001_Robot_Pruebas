@@ -421,9 +421,11 @@ class Outbox:
                                (str(error)[:500], key))
 
     def _reject(self, row: dict[str, Any], error: Exception) -> None:
-        log.error("El Control Room rechazó un envío del buzón (%s %s): %s. Queda en el buzón como rechazado para "
-                  "revisarlo.", row["metodo"], row["ruta"].split("?", 1)[0], error)
         code = getattr(error, "error", None)
+        stale = code == "item_cambiado"  # el ítem ya no estaba como decía el envío: no es una falla, ya no corresponde
+        log.log(logging.WARNING if stale else logging.ERROR,
+                "El Control Room rechazó un envío del buzón (%s %s): %s. Queda en el buzón como rechazado para "
+                "revisarlo.", row["metodo"], row["ruta"].split("?", 1)[0], error)
         reason = f"{code}: {getattr(error, 'detail', None) or error}" if code else str(error)
         with self._filing, self._tolerating("anotar un envío rechazado"), self._transaction() as connection:
             connection.execute(
