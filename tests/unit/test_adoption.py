@@ -12,7 +12,7 @@ import pytest
 
 from rpa_core import dbutil
 from rpa_core.agent import Agent, CommandExecutor, ControlRoomClient, ProcessInfo, service
-from rpa_core.central import Adoption, ControlRoomQueue, Outbox, queue_left_here
+from rpa_core.central import Adoption, ControlRoomQueue, Outbox, adopt, queue_left_here
 from rpa_core.queue import COMPLETED, NewItem, QueueReader, WorkQueue, reader
 from rpa_core.runs import ControlState, RunReader, RunRegistry
 from tests.fake_central import FakeCentralRoom
@@ -203,6 +203,42 @@ def test_si_la_version_anterior_siguio_con_la_misma_cola_no_se_trabaja(room: Fak
     assert base.is_file() and list(runtime.glob("robot.db.migrada-*")) == []
     reason = queue_left_here(ControlRoomClient(room.url, TOKEN), base, QUEUE)
     assert reason == state["error"] and "se haría otra vez" in reason
+
+
+def test_el_aviso_no_pregunta_solicitud_por_solicitud(room: FakeCentralRoom, runtime: Path,
+                                                      monkeypatch: pytest.MonkeyPatch):
+    """El agente mira en cada ciclo: con cientos de solicitudes, preguntar por cada una demoraría su latido."""
+    queue = WorkQueue(runtime / "robot.db", QUEUE)
+    for number in range(4):
+        queue.add_request(source="archivo", source_name=f"{number}.xlsx", content_sha256=f"otro-{number}",
+                          items=[NewItem(row_number=1, key=f"K{number}", payload={})])
+    copy = (runtime / "robot.db").read_bytes()
+    agent_for(room, runtime).cycle()
+    base = put_back(runtime, copy)
+    WorkQueue(base, QUEUE).add_request(source="archivo", source_name="nuevo.xlsx", content_sha256="h9", items=[
+        NewItem(row_number=1, key="K9", payload={})])
+    del room.calls[:]
+    client = ControlRoomClient(room.url, TOKEN)
+    reason = queue_left_here(client, base, QUEUE)
+    assert reason is not None and "tiene 1 solicitud(es) que el Control Room no conoce" in reason
+    assert [path for path, *_ in room.calls] == ["queue/state", "queue/requests"]
+    monkeypatch.setattr(adopt, "LISTED", 2)  # si no caben todas, pregunta por las que no salieron
+    assert queue_left_here(client, base, QUEUE) == reason
+
+
+def test_si_el_agente_la_renombra_mientras_otro_la_mira_era_la_que_paso(room: FakeCentralRoom, runtime: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch):
+    """El agente y una ejecución que parte pueden mirar a la vez: la ejecución no se pierde por eso."""
+    copy = (runtime / "robot.db").read_bytes()
+    agent_for(room, runtime).cycle()
+    base = put_back(runtime, copy)
+
+    def renamed(_reader: QueueReader) -> None:
+        base.rename(base.with_name("robot.db.migrada-20261230"))
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(QueueReader, "snapshot", renamed)
+    assert queue_left_here(ControlRoomClient(room.url, TOKEN), base, QUEUE) is None
 
 
 def test_una_base_que_no_se_puede_leer_se_dice_y_el_agente_sigue(room: FakeCentralRoom, runtime: Path,

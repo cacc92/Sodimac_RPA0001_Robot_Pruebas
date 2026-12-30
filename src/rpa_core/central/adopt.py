@@ -32,12 +32,15 @@ from urllib.parse import quote
 
 from rpa_core.agent.client import ControlRoomAnswerError, ControlRoomClient
 from rpa_core.locks import single_instance
+from rpa_core.queue import RequestRecord
 from rpa_core.queue.reader import QueueNotFoundError, QueueReader
 from rpa_core.timeutil import Clock, SystemClock, to_local
 
 log = logging.getLogger(__name__)
 
 KEEP_DAYS = 30
+LISTED = 1000
+"""Cuántas solicitudes entrega de una vez el Control Room, como máximo (contrato, ``GET /queue/requests``)."""
 MIGRATED = re.compile(r"\.migrada-(\d{8})(?:-\d+)?$")
 Hook = Callable[[], None]
 
@@ -72,6 +75,8 @@ def queue_left_here(client: ControlRoomClient, queue_db: Path, queue_name: str,
     except QueueNotFoundError:
         return None
     except sqlite3.Error as error:  # dañada, o tomada por otro programa: se mira de nuevo en el ciclo siguiente
+        if not queue_db.is_file():  # el agente la renombró mientras tanto: era la que pasó
+            return None
         return (f"No se pudo leer la cola que hay en esta máquina, en {queue_db.name} ({error}). La del robot ya vive"
                 " en el Control Room: no se trabaja hasta saber qué trae esa.")
     if not requests:
@@ -80,13 +85,22 @@ def queue_left_here(client: ControlRoomClient, queue_db: Path, queue_name: str,
     known_db = state.get("queue_db_id")
     if passed and known_db is not None and known_db == db_id:
         return None
-    unknown = [request.request_ref for request in requests if not _known(client, request.request_id)]
+    unknown = [request.request_ref for request in _unknown(client, requests)]
     if passed and known_db is None and not unknown:  # un Control Room que no dice de qué base vino su cola
         return None
     what = (f"tiene {len(unknown)} solicitud(es) que el Control Room no conoce ({', '.join(unknown[:5])}"
             f"{'…' if len(unknown) > 5 else ''})" if unknown else "siguió cambiando después de pasar al Control Room")
     return (f"En esta máquina hay otra cola, en {queue_db.name}, y {what}: la usó una versión anterior del robot. No se"
             " trabaja hasta que alguien decida cuál vale, porque lo que hizo esa versión se haría otra vez.")
+
+
+def _unknown(client: ControlRoomClient, requests: Sequence[RequestRecord]) -> list[RequestRecord]:
+    """Las solicitudes que el Control Room no tiene. Trae las últimas de una vez, porque el agente mira en cada ciclo;
+    solo si no caben todas pregunta una por una por las que no salieron."""
+    listed = client.call("GET", f"queue/requests?limit={LISTED}").get("requests") or []
+    known = {str(item.get("request_id")) for item in listed}
+    missing = [request for request in requests if request.request_id not in known]
+    return missing if len(listed) < LISTED else [item for item in missing if not _known(client, item.request_id)]
 
 
 def _known(client: ControlRoomClient, request_id: str) -> bool:
