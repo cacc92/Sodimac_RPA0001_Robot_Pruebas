@@ -13,6 +13,9 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 - **No escribir en el repo de RPA00166** (`../Sodimac_RPA00166_Carga_Promociones_Pangui`) sin un pedido explícito.
   Leerlo sí. `src/rpa_core` es una copia de su framework: si cambia algo genérico aquí, avísele al usuario que
   quizá convenga llevarlo allá, y anote en el README las diferencias con el original.
+- **Conectar un robot no cambia cómo trabaja, solo dónde se guardan las cosas** (regla del usuario, 29-12-2026).
+  `rpa_core/central` la cuida: lo que el robot ya hizo se avisa sin esperar ni cortarse
+  (`ControlRoomQueue.without_waiting`). Un cambio aquí llega a los robots que lo copian: revíselo con esa regla.
 - La cola vive en el Control Room (agente 2.0.0): la cambian el robot, por la API de la cola central
   (`rpa_core/central`), y los comandos del Control Room que aplica el agente (`rpa_core/agent/commands.py`: candado,
   claves fijas por comando y la historia con el usuario). En la máquina solo queda el buzón de envíos.
@@ -35,10 +38,11 @@ Room (`../Sodimac_ControlRoom_RPA`) y su agente de escritorio (`../Sodimac_Contr
 
 - `src/rpa_core/`: framework copiado de RPA00166 (cola SQLite, registro de ejecuciones y pausa en `runs.py`,
   agente del Control Room en `agent/`, candado, la línea de arranque en `bootstrap.py`, la declaración de su
-  configuración en `settings.py` y logs). `central/` es la cola en el
-  Control Room: `ControlRoomQueue` (las mismas funciones de `WorkQueue`, más `take_next`), el buzón `Outbox`,
-  `CentralRuns`, `ControlRoomLogHandler` (también la consola de cada ejecución, logger `consola`) y `Adoption` (el paso de la cola, que hace el agente). No conoce al proceso:
-  `tests/unit/test_architecture.py` lo revisa.
+  configuración en `settings.py` y logs). `central/` es la cola en el Control Room: `ControlRoomQueue` (las mismas
+  funciones de `WorkQueue`, más `take_next` y `without_waiting`, que avisa sin esperar), el buzón `Outbox` (lo entrega
+  otro hilo), `CentralRuns`, `ControlRoomLogHandler` (también la consola de cada ejecución, logger `consola`) y
+  `Adoption` (el paso de la cola, que hace el agente). No conoce al proceso: `tests/unit/test_architecture.py` lo
+  revisa.
 - `src/rpa0001/`: el proceso.
   - `settings.py`: la conexión de la línea de arranque, sus variables (`DECLARATION`: la simulación, con los valores
     del código, y la credencial opcional ficticia `SISTEMA_FICTICIO`) y las carpetas de trabajo, las de la carpeta

@@ -113,11 +113,14 @@ Desde el agente de los robots 2.0.0, la cola, las ejecuciones, la pausa y el reg
   `runtime\control.db` a `<nombre>.migrada-AAAAMMDD` y las borra a los 30 días. Con un Control Room anterior (no
   conoce la cola central), sigue mandando la copia como antes.
 - **Cada ítem se toma con préstamo** (`take_next`): dos ejecuciones nunca reciben el mismo, y si la ejecución muere, el
-  Control Room lo devuelve a Pendiente solo. Una ejecución a la vez, en cualquier máquina.
+  Control Room lo devuelve a Pendiente solo. Una ejecución a la vez, en cualquier máquina. Si el Control Room no responde
+  al tomar el siguiente, lo espera unos 2 minutos antes de detenerse (agente 3.0.1): un reinicio no corta la ejecución.
 - **La pausa es del Control Room**: `ejecutar` no empieza y deja de tomar ítems apenas la ponen.
 - **El buzón** (`runtime\buzon.db`, y `runtime\buzon-agente.db` del agente) guarda lo que el Control Room no recibió
   (por ejemplo, el resultado de un ítem durante un corte de red) y lo entrega apenas responde, en orden y una sola
-  vez. En operación normal está vacío.
+  vez. En operación normal está vacío. Desde el agente 3.0.1 lo entrega otro hilo: con el Control Room colgado, el
+  trabajo lo espera a lo más una vez (unos 20 segundos) y sigue, y el avance de la ejecución no se espera nunca. Al
+  terminar, ya sin trabajo que demorar, el cierre de la ejecución insiste una vez más con todo lo que quede.
 - **El registro técnico** también llega al Control Room, en lotes de pocos segundos; `logs\` sigue igual. Desde el agente
   2.1.0, lo que la ejecución muestra en la consola (cada solicitud cargada, el resultado de cada ítem, el resumen
   final) también va a su registro, línea por línea y sin secretos, con el logger `consola`: en la pestaña «Registro» de
@@ -184,5 +187,7 @@ de la cola; agente 2.0.0) se escribió aquí y se copia igual a los demás robot
 también está aquí: el proceso puede fijar el `request_id` de una carga (RPA0002 sigue anotando sus avisos aunque el
 Control Room no responda), una carga o un cambio de muchos ítems queda entero en el buzón, `update_items` acepta lo
 propio de cada ítem (detalle, avance, datos personales y completos) y parte por tamaño, y `take_next` toma solo entre
-los ítems que elige el proceso (`item_uids`, también en revisión manual si se pide esa fila: RPA00166). `src\rpa0001`
+los ítems que elige el proceso (`item_uids`, también en revisión manual si se pide esa fila: RPA00166). Con
+`ControlRoomQueue.without_waiting()` (agente 3.0.1) un robot avisa lo que ya hizo sin esperar la respuesta y sin
+cortarse si el Control Room la rechaza: así conectarlo no cambia cómo trabaja (RPA0002 y RPA00166). `src\rpa0001`
 es el proceso. Las pruebas usan un Control Room falso con la cola central (`tests/fake_central.py`).
