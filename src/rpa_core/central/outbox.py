@@ -84,9 +84,9 @@ WAIT_DELAYS_S = (2.0, 5.0, 10.0, 15.0, 30.0, 30.0, 30.0)
 de lo que demora en volver de un reinicio."""
 WAIT_MOST_S = 150.0
 """Y si cada intento demora (está colgado), hasta cuándo se empieza otro."""
-CATCH_UP_S = 20.0
+CATCH_UP_S = 60.0
 """Lo más que un envío del que se necesita la respuesta espera a que salgan los anteriores, si el Control Room contesta
-pero muy lento."""
+pero muy lento. Pasado eso queda en el buzón detrás de ellos y el robot sigue sin su respuesta."""
 SENDER_DELAYS_S = (1.0, 3.0, 10.0, 30.0)
 """Cada cuánto vuelve a probar el hilo que entrega el buzón mientras el Control Room no responde (la última se
 repite)."""
