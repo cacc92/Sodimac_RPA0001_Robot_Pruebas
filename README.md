@@ -118,8 +118,9 @@ partir piden ahí sus variables; si no responde, insisten dos veces en 4 segundo
   hay una base que no es la que pasó, la usó una versión anterior después del paso: lo que hizo con ella no está allá,
   donde esos ítems siguen Pendiente, y el robot los haría de nuevo. El agente la deja donde está y lo dice en la página
   del robot, y `ejecutar` y `procesar` terminan con código 1 sin registrar la ejecución (`queue_left_here`). Una persona
-  decide cuál vale: la de la máquina, eliminando el robot en el Control Room con su cola y conectándolo de nuevo; o la
-  del Control Room, sacando la base de la carpeta. El aviso se va solo.
+  decide cuál vale: la de la máquina, eliminando el robot en el Control Room con su cola, quitándolo de la máquina en el
+  agente de escritorio y conectándolo de nuevo; o la del Control Room, sacando la base de la carpeta después de poner al
+  día lo que esa versión hizo. El aviso se va solo.
 - **Cada ítem se toma con préstamo** (`take_next`): dos ejecuciones nunca reciben el mismo, y si la ejecución muere, el
   Control Room lo devuelve a Pendiente solo. Una ejecución a la vez, en cualquier máquina. Si el Control Room no responde
   al tomar el siguiente, lo espera unos 2 minutos antes de detenerse (agente 3.0.1): un reinicio no corta la ejecución.
