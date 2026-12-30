@@ -4,9 +4,9 @@ Uso típico al arrancar un componente::
 
     setup_logging("worker", log_dir=settings.paths.logs_dir)
 
-Las claves que se leen del Administrador de credenciales se registran solas en el enmascarador
-(``register_secret``). Desde ese momento su valor nunca llega a un log, aunque alguien lo imprima
-por error. También se ocultan las cookies de sesión y los campos de clave de los formularios.
+Las claves que llegan en la línea de arranque (``rpa_core.bootstrap``) se registran solas en el
+enmascarador (``register_secret``). Desde ese momento su valor nunca llega a un log, aunque alguien lo
+imprima por error. También se ocultan las cookies de sesión y los campos de clave de los formularios.
 """
 
 from __future__ import annotations

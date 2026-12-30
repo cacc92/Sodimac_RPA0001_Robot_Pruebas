@@ -7,7 +7,8 @@ una sola línea JSON y la cierra:
 - ``control_room``: la dirección (``url``), el token del robot (``token``) y, si la máquina tiene una, su lista de
   certificados (``ca_bundle``);
 - en una ejecución, además quién la pidió (``origin``), sus tareas (``tasks``) y sus credenciales (``credentials``:
-  ``{nombre: {"user": ..., "secret": ...}}``), que el Control Room entregó cifradas a la máquina para esa orden.
+  ``{nombre: {"user": ..., "secret": ..., "changed_at": ...}}``), que el Control Room entregó cifradas a la máquina para
+  esa orden. ``changed_at`` (agente 3.1.0) es cuándo se guardó la clave en el Control Room.
 
 Sus variables las pide el proceso al Control Room (``rpa_core.settings``). Si no hay línea (se inició sin el agente de
 escritorio, por ejemplo desde una consola), el robot termina con ``NO_DESKTOP``. Este es el único módulo que lee la
@@ -21,11 +22,13 @@ import json
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import IO, Any
 from urllib.parse import urlsplit
 
 from rpa_core.errors import ConfigurationError
 from rpa_core.logs import register_secret
+from rpa_core.timeutil import from_iso
 
 LINE_MAX = 512 * 1024
 """Lo más largo que se lee: caben 50 credenciales de 64 KB con holgura."""
@@ -47,6 +50,9 @@ class Credential:
 
     user: str | None
     secret: str = field(repr=False)
+    changed_at: datetime | None = None
+    """Cuándo se guardó su clave en el Control Room (agente 3.1.0): así un robot que se bloqueó porque le rechazaron la
+    clave sabe que alguien la cambió. ``None`` si el Control Room o el agente de escritorio son anteriores."""
 
 
 @dataclass(frozen=True)
@@ -71,6 +77,16 @@ def _url(value: Any) -> str:
     return url
 
 
+def _moment(value: Any) -> datetime | None:
+    """Una fecha ISO con zona horaria, o ``None``: es informativa, una que no se entiende no impide partir."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return from_iso(value)
+    except ValueError:
+        return None
+
+
 def _credentials(value: Any) -> dict[str, Credential]:
     if value is None:
         return {}
@@ -85,7 +101,7 @@ def _credentials(value: Any) -> dict[str, Credential]:
                 or len(secret) > SECRET_MAX:
             raise BootstrapError(f"La credencial {name[:64]} que entregó el agente de escritorio no se puede leer.")
         register_secret(secret)  # nunca sale en un registro
-        result[name] = Credential(user, secret)
+        result[name] = Credential(user, secret, _moment(item.get("changed_at")))
     return result
 
 

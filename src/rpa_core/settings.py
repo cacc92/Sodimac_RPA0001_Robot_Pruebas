@@ -16,12 +16,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from rpa_core.bootstrap import Bootstrap, Credential
-from rpa_core.errors import ConfigurationError
+from rpa_core.errors import ConfigurationError, SystemException
 
 NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 """El nombre de una variable o de una credencial: mayúsculas, números y guiones bajos (``SPF_URL``)."""
@@ -117,13 +118,29 @@ class Poster(Protocol):
     def post(self, resource: str, body: dict[str, Any]) -> dict[str, Any]: ...
 
 
-def load_variables(client: Poster, declaration: Declaration) -> dict[str, Any]:
+RETRY_DELAYS_S = (1.0, 3.0)
+"""Cuánto se espera antes de pedir de nuevo las variables: lo mismo que ``rpa_core.central`` con una escritura."""
+
+
+def load_variables(client: Poster, declaration: Declaration, *,
+                   sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
     """Las variables del proceso en esta máquina, ya con su tipo (``POST /variables``).
+
+    Es lo primero que una ejecución le pide al Control Room. Si no responde, insiste al segundo y a los 3 segundos: un
+    corte de un instante no deja al robot sin partir.
 
     ``ConfigurationError`` si falta una obligatoria o una no cumple su tipo: el robot no trabaja sin su configuración,
     y el mensaje dice cuáles completar en el Control Room.
     """
-    answer = client.post("variables", {"config_hash": declaration.fingerprint(), "config": declaration.contract()})
+    body = {"config_hash": declaration.fingerprint(), "config": declaration.contract()}
+    for delay in (*RETRY_DELAYS_S, None):
+        try:
+            answer = client.post("variables", body)
+            break
+        except SystemException as error:
+            if delay is None or not error.retryable:  # el token no sirve, o el pedido está mal: insistir no lo arregla
+                raise
+            sleep(delay)
     missing = [str(name) for name in answer.get("missing") or []]
     invalid = [str(name) for name in answer.get("invalid") or []]
     if missing or invalid:

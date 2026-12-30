@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import pytest
 
-from rpa_core.agent import Agent, CommandExecutor, ControlRoomClient, ProcessInfo
-from rpa_core.central import Adoption, ControlRoomQueue, Outbox
-from rpa_core.queue import NewItem, QueueReader, WorkQueue
+from rpa_core import dbutil
+from rpa_core.agent import Agent, CommandExecutor, ControlRoomClient, ProcessInfo, service
+from rpa_core.central import Adoption, ControlRoomQueue, Outbox, adopt, queue_left_here
+from rpa_core.queue import COMPLETED, NewItem, QueueReader, WorkQueue, reader
 from rpa_core.runs import ControlState, RunReader, RunRegistry
 from tests.fake_central import FakeCentralRoom
 from tests.fake_control_room import TOKEN
@@ -74,7 +77,7 @@ def test_el_agente_manda_lo_ultimo_pasa_la_cola_y_deja_la_maquina_sin_bases(room
     sent = len(room.calls_to("queue"))
     agent.cycle()  # desde ahora, solo el latido
     assert len(room.calls_to("queue")) == sent
-    assert room.heartbeats[-1]["agent"]["version"] == "3.0.1"
+    assert room.heartbeats[-1]["agent"]["version"] == "3.1.0"
 
 
 def test_un_item_largo_no_impide_pasar_la_cola(room: FakeCentralRoom, runtime: Path):
@@ -111,6 +114,180 @@ def test_si_la_copia_no_llega_completa_no_pasa_y_lo_reintenta(room: FakeCentralR
     assert not agent.central and (runtime / "robot.db").exists() and room.adopted == []
     agent.cycle()
     assert agent.central and room.adopted
+
+
+def test_mientras_espera_pasar_la_base_no_se_toca(room: FakeCentralRoom, runtime: Path,
+                                                 monkeypatch: pytest.MonkeyPatch):
+    """Una ejecución de la versión anterior puede estar trabajando con ella, y el respaldo tiene que servirle a esa
+    versión si hay que volver atrás. Antes, los plazos de los datos personales la abrían para escribir y la pasaban al
+    formato nuevo."""
+    opened: list[object] = []
+    monkeypatch.setattr(service, "WorkQueue", lambda *args, **options: opened.append(args))
+    room.personal_data = {"anonymize_after_days": 90, "delete_after_days": 365}
+    before = (runtime / "robot.db").read_bytes()
+    agent = agent_for(room, runtime)
+    room.fail_next("queue", 500)  # este ciclo todavía no la pasa
+    agent.cycle()
+    assert not agent.central and opened == [] and (runtime / "robot.db").read_bytes() == before
+    agent.cycle()
+    assert agent.central and opened == []
+    with FakeCentralRoom(central=False, supported=False) as old:  # uno anterior no la recibe: ahí se aplican
+        (runtime / "robot.db").write_bytes(before)
+        agent_for(old, runtime).cycle()
+    assert len(opened) == 1
+
+
+def test_una_cola_creada_al_volver_a_la_version_anterior_no_se_pierde(room: FakeCentralRoom, runtime: Path):
+    """La cola ya vive en el Control Room, alguien volvió a la versión anterior y siguió trabajando: esa cola nueva no
+    se renombra como respaldo (se borraría a los 30 días). Queda donde está y el Control Room lo muestra."""
+    agent_for(room, runtime).cycle()
+    known = next(iter(room.c_requests))
+    WorkQueue(runtime / "robot.db", QUEUE).add_request(
+        source="archivo", source_name="nuevo.xlsx", content_sha256="h9", items=[NewItem(row_number=1, key="K9",
+                                                                                        payload={})])
+    agent = agent_for(room, runtime)
+    assert agent.cycle().central
+    assert (runtime / "robot.db").is_file() and len(list(runtime.glob("robot.db.migrada-*"))) == 1
+    state = room.heartbeats[-1]["state"]
+    assert state["queue_ok"] is False and "tiene 1 solicitud(es) que el Control Room no conoce" in state["error"]
+    assert list(room.c_requests) == [known]
+    agent.cycle()
+    assert room.heartbeats[-1]["state"]["queue_ok"] is False  # lo sigue diciendo
+
+    (runtime / "robot.db").rename(runtime / "revisada.db")  # una persona la sacó: el aviso se va solo
+    agent.cycle()
+    assert room.heartbeats[-1]["state"] == {"paused": False, "queue_ok": True}
+    assert (runtime / "revisada.db").is_file()
+
+
+def put_back(runtime: Path, content: bytes) -> Path:
+    """La base como estaba al pasar, otra vez en su lugar: el paso se cortó antes de renombrarla o alguien la repuso."""
+    for path in runtime.glob("robot.db.migrada-*"):
+        path.unlink()
+    (runtime / "robot.db").write_bytes(content)
+    return runtime / "robot.db"
+
+
+@pytest.mark.parametrize("tells_db", [True, False], ids=["0.30.0", "anterior"])
+def test_si_el_paso_se_corto_antes_de_renombrar_la_base_lo_termina(room: FakeCentralRoom, runtime: Path,
+                                                                   tells_db: bool):
+    """La cola pasó y la app se cerró antes de renombrar la base: es la misma, y llega justo hasta donde llegaba."""
+    room.tells_db = tells_db
+    copy = (runtime / "robot.db").read_bytes()
+    agent_for(room, runtime).cycle()
+    base = put_back(runtime, copy)
+    if tells_db:
+        room.c_requests.clear()  # el Control Room ya borró esa solicitud por su plazo: la base sigue siendo la que pasó
+    assert queue_left_here(ControlRoomClient(room.url, TOKEN), base, QUEUE) is None  # así el robot puede trabajar
+    agent_for(room, runtime).cycle()
+    assert not base.exists() and len(list(runtime.glob("robot.db.migrada-*"))) == 1
+    assert room.heartbeats[-1]["state"]["queue_ok"] is True
+
+
+@pytest.mark.parametrize("tells_db", [True, False], ids=["0.30.0", "anterior"])
+def test_si_la_version_anterior_siguio_con_la_misma_cola_no_se_trabaja(room: FakeCentralRoom, runtime: Path,
+                                                                       tells_db: bool):
+    """Alguien repuso la base y volvió a la versión anterior, que terminó los ítems. En el Control Room siguen
+    Pendiente: guardar esa base como respaldo y trabajar los haría dos veces en el sistema de destino."""
+    room.tells_db = tells_db
+    copy = (runtime / "robot.db").read_bytes()
+    agent_for(room, runtime).cycle()
+    base = put_back(runtime, copy)
+    old = WorkQueue(base, QUEUE)
+    for item in old.items():
+        old.update_item(item.item_uid, event="COMPLETADO", actor="robot", status=COMPLETED)
+    agent = agent_for(room, runtime)
+    assert agent.cycle().central
+    state = room.heartbeats[-1]["state"]
+    assert state["queue_ok"] is False and "siguió cambiando después de pasar al Control Room" in state["error"]
+    assert base.is_file() and list(runtime.glob("robot.db.migrada-*")) == []
+    reason = queue_left_here(ControlRoomClient(room.url, TOKEN), base, QUEUE)
+    assert reason == state["error"] and "se haría otra vez" in reason
+
+
+def test_el_aviso_no_pregunta_solicitud_por_solicitud(room: FakeCentralRoom, runtime: Path,
+                                                      monkeypatch: pytest.MonkeyPatch):
+    """El agente mira en cada ciclo: con cientos de solicitudes, preguntar por cada una demoraría su latido."""
+    queue = WorkQueue(runtime / "robot.db", QUEUE)
+    for number in range(4):
+        queue.add_request(source="archivo", source_name=f"{number}.xlsx", content_sha256=f"otro-{number}",
+                          items=[NewItem(row_number=1, key=f"K{number}", payload={})])
+    copy = (runtime / "robot.db").read_bytes()
+    agent_for(room, runtime).cycle()
+    base = put_back(runtime, copy)
+    WorkQueue(base, QUEUE).add_request(source="archivo", source_name="nuevo.xlsx", content_sha256="h9", items=[
+        NewItem(row_number=1, key="K9", payload={})])
+    del room.calls[:]
+    client = ControlRoomClient(room.url, TOKEN)
+    reason = queue_left_here(client, base, QUEUE)
+    assert reason is not None and "tiene 1 solicitud(es) que el Control Room no conoce" in reason
+    assert [path for path, *_ in room.calls] == ["queue/state", "queue/requests"]
+    monkeypatch.setattr(adopt, "LISTED", 2)  # si no caben todas, pregunta por las que no salieron
+    assert queue_left_here(client, base, QUEUE) == reason
+
+
+def test_si_el_agente_la_renombra_mientras_otro_la_mira_era_la_que_paso(room: FakeCentralRoom, runtime: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch):
+    """El agente y una ejecución que parte pueden mirar a la vez: la ejecución no se pierde por eso."""
+    copy = (runtime / "robot.db").read_bytes()
+    agent_for(room, runtime).cycle()
+    base = put_back(runtime, copy)
+
+    def renamed(_reader: QueueReader) -> None:
+        base.rename(base.with_name("robot.db.migrada-20261230"))
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(QueueReader, "snapshot", renamed)
+    assert queue_left_here(ControlRoomClient(room.url, TOKEN), base, QUEUE) is None
+
+
+def test_una_base_que_no_se_puede_leer_se_dice_y_el_agente_sigue(room: FakeCentralRoom, runtime: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch):
+    """Con la cola en el Control Room, una base dañada no lo devuelve a mandar la copia. Una que tiene tomada otro
+    programa se mira de nuevo en el ciclo siguiente."""
+    monkeypatch.setattr(reader, "open_read_only", partial(dbutil.open_read_only, timeout_s=0.1))  # sin esperar 10 s
+    copy = (runtime / "robot.db").read_bytes()
+    agent_for(room, runtime).cycle()
+    base = put_back(runtime, b"esto no es una base" * 100)
+    agent = agent_for(room, runtime)
+    assert agent.cycle().central
+    assert "No se pudo leer la cola que hay en esta máquina" in room.heartbeats[-1]["state"]["error"]
+    assert base.read_bytes().startswith(b"esto no es una base")
+
+    base.write_bytes(copy)
+    busy = sqlite3.connect(base, isolation_level=None)
+    busy.execute("PRAGMA locking_mode = EXCLUSIVE")
+    busy.execute("BEGIN EXCLUSIVE")
+    assert agent.cycle().central and "is locked" in room.heartbeats[-1]["state"]["error"]
+    busy.execute("ROLLBACK")
+    busy.close()
+    agent.cycle()
+    assert room.heartbeats[-1]["state"]["queue_ok"] is True and not base.exists()  # era la que pasó
+
+
+def test_sin_base_no_pregunta_nada_y_sin_paso_tampoco_estorba(room: FakeCentralRoom, runtime: Path):
+    client = ControlRoomClient(room.url, TOKEN)
+    assert queue_left_here(client, runtime / "no-esta.db", QUEUE) is None
+    assert queue_left_here(client, runtime / "robot.db", QUEUE) is None  # todavía no pasa: lo dice el Control Room
+    room.central = True
+    WorkQueue(runtime / "vacia.db", QUEUE)  # una base sin solicitudes no trae nada que perder
+    assert queue_left_here(client, runtime / "vacia.db", QUEUE) is None
+
+
+def test_un_respaldo_que_no_se_deja_borrar_no_detiene_al_agente(room: FakeCentralRoom, runtime: Path,
+                                                               monkeypatch: pytest.MonkeyPatch):
+    old = runtime / "robot.db.migrada-20260101"
+    old.write_bytes(b"")
+    unlink = Path.unlink
+
+    def in_use(self: Path, missing_ok: bool = False) -> None:
+        if self == old:
+            raise PermissionError(13, "El proceso no puede obtener acceso al archivo")
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", in_use)
+    agent = agent_for(room, runtime)
+    assert agent.cycle().central and old.exists()
 
 
 def test_las_bases_renombradas_se_borran_a_los_30_dias(room: FakeCentralRoom, runtime: Path):

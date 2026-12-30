@@ -59,7 +59,7 @@ class EnvironmentNotReadyError(SystemException):
 
 
 class CredentialNotFoundError(SystemException):
-    """La credencial no existe en el Administrador de credenciales de la cuenta del robot."""
+    """La credencial no llegó: falta en «Credenciales» del robot, en el Control Room."""
 
     code = "CREDENCIAL_NO_ENCONTRADA"
     expclass = EXPCLASS01

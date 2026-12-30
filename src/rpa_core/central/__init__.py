@@ -5,9 +5,10 @@
 - ``CentralRuns``: las ejecuciones, con su aviso de cada minuto.
 - ``ControlRoomLogHandler``: el registro técnico, también en el Control Room.
 - ``Adoption``: el paso de la cola al Control Room, que hace el agente una sola vez.
+- ``queue_left_here``: por qué no se puede trabajar, si después del paso quedó otra cola en la máquina.
 """
 
-from rpa_core.central.adopt import Adoption
+from rpa_core.central.adopt import Adoption, queue_left_here
 from rpa_core.central.errors import (
     ItemTakenError,
     NotCentralError,
@@ -35,4 +36,5 @@ __all__ = [
     "RunBusyError",
     "RunEndedError",
     "SentLaterError",
+    "queue_left_here",
 ]
