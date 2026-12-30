@@ -17,8 +17,9 @@ Tres formas de hablarle al Control Room, según lo que necesita el trabajo:
   irreversible): o el Control Room responde en ese momento, o el robot no sigue. Si no seguir es detener el trabajo, lo
   espera un par de minutos (``wait``): un reinicio o una actualización del Control Room no corta la ejecución.
 
-Si el Control Room responde que un envío pendiente ya no sirve (por ejemplo, el ítem cambió), ese envío pasa a la
-tabla ``rechazado`` con el motivo y queda en el log como error, para que una persona lo revise.
+Si el Control Room responde que un envío pendiente ya no sirve, ese envío pasa a la tabla ``rechazado`` con el motivo y
+queda en el log como error, para que una persona lo revise. Si es porque el ítem ya no está como decía el envío
+(``item_cambiado``), queda como advertencia: el aviso llegó tarde y ya no corresponde.
 
 El archivo del buzón también puede fallar un momento (otro programa lo tiene tomado, el disco se llenó). El trabajo no
 se entera: lo que no se pudo anotar queda en memoria y se anota apenas se pueda.
@@ -89,6 +90,8 @@ pero muy lento."""
 SENDER_DELAYS_S = (1.0, 3.0, 10.0, 30.0)
 """Cada cuánto vuelve a probar el hilo que entrega el buzón mientras el Control Room no responde (la última se
 repite)."""
+YIELD_S = 0.05
+"""Lo que el hilo que entrega el buzón deja libre el turno cuando se lo cede al trabajo."""
 FILE_WAIT_S = 1.0
 """Lo más que el trabajo espera al archivo del buzón si otro programa lo tiene tomado."""
 
@@ -108,6 +111,8 @@ class Outbox:
         self._sender_delays_s = sender_delays_s
         self._turn = threading.RLock()
         """Una entrega a la vez: el buzón sale en orden aunque hablen el trabajo y el hilo que lo entrega."""
+        self._wanted = threading.Event()
+        """El trabajo espera el turno (``_own_turn``): el hilo que entrega el buzón se lo cede después de este envío."""
         self._silent = threading.Event()
         """El Control Room no respondió la última vez: el trabajo no lo espera hasta que vuelva a responder."""
         self._stopped_by: Exception | None = None
@@ -172,7 +177,7 @@ class Outbox:
         if self._silent.is_set() and not last and self.pending():  # el otro hilo ya está probando
             self.later(method, resource, body, key=key)
             raise QueuedWriteError(silent, detail=name, filed=self._is_filed(key))
-        with self._turn:  # si lo tenía el otro hilo, puede que recién se sepa que no responde
+        with self._own_turn():  # si lo tenía el otro hilo, puede que recién se sepa que no responde
             if self.pending() and (last or not self._silent.is_set()):
                 self.flush(retry=last, most_s=None if last else CATCH_UP_S)
             if self.pending():
@@ -197,18 +202,20 @@ class Outbox:
             return answer
 
     def send_now(self, method: str, resource: str, body: dict[str, Any] | None = None, *, key: str | None = None,
-                 wait: bool = False) -> dict[str, Any]:
+                 wait: bool = False, patient: bool = True) -> dict[str, Any]:
         """Sin buzón: o el Control Room responde ahora, o ``ControlRoomUnavailableError``. Antes entrega lo pendiente:
         con algo en el buzón, lo que se lee podría no estar al día.
 
         ``wait``: sin esta respuesta el trabajo se detiene, así que antes de darse por vencido lo espera (siempre con la
-        misma clave: no se aplica dos veces). Si lo que pasa es que ya no acepta al robot, no hay nada que esperar."""
+        misma clave: no se aplica dos veces). Si lo que pasa es que ya no acepta al robot, no hay nada que esperar.
+        ``patient=False``: el trabajo puede seguir sin esta respuesta, así que no la pide de nuevo a un Control Room que
+        se quedó callado."""
         if method != "GET":
             key = key or uuid.uuid4().hex
         started = time.monotonic()
         for attempt, delay in enumerate((*(self._wait_delays_s if wait else ()), None)):
             try:
-                return self._ask(method, resource, body, key, patient=not wait)
+                return self._ask(method, resource, body, key, patient=patient and not wait)
             except ControlRoomUnavailableError as error:
                 if delay is None or time.monotonic() - started > WAIT_MOST_S:
                     raise
@@ -220,7 +227,7 @@ class Outbox:
 
     def _ask(self, method: str, resource: str, body: dict[str, Any] | None, key: str | None, *,
              patient: bool) -> dict[str, Any]:
-        with self._turn:
+        with self._own_turn():
             if self.pending():
                 self.flush(retry=True)
             if self.pending():
@@ -230,15 +237,17 @@ class Outbox:
                                                   detail=str(self._stopped_by) if self._stopped_by else None)
             return self._deliver(method, resource, body, key, patient=patient)
 
-    def flush(self, *, retry: bool = False, most_s: float | None = None) -> int:
+    def flush(self, *, retry: bool = False, most_s: float | None = None, yielding: bool = False) -> int:
         """Entrega lo pendiente, en orden. Se detiene en el primero que no sale (el Control Room no responde) y
         devuelve cuántos entregó; los que el Control Room rechaza pasan a ``rechazado``. Con ``retry``, cada uno con sus
-        reintentos rápidos; con ``most_s``, no empieza otro pasado ese tiempo. Nunca levanta."""
+        reintentos rápidos; con ``most_s``, no empieza otro pasado ese tiempo; con ``yielding``, tampoco si el trabajo
+        espera el turno. Nunca levanta."""
         delivered = 0
         started = time.monotonic()
         with self._turn:
             self._stopped_by = None
-            while most_s is None or time.monotonic() - started < most_s:
+            while (most_s is None or time.monotonic() - started < most_s) and not (
+                    yielding and self._wanted.is_set()):
                 try:
                     row = self._first()
                 except sqlite3.Error as error:
@@ -275,6 +284,20 @@ class Outbox:
 
     # --- detalle: entregar -------------------------------------------------------------------------------------------
 
+    @contextmanager
+    def _own_turn(self) -> Iterator[None]:
+        """El turno para un envío cuya respuesta espera el trabajo. Con mucho en el buzón y un Control Room lento, el
+        otro hilo no lo hace esperar a que salga todo: se lo cede apenas termina el que está entregando."""
+        self._wanted.set()
+        try:
+            self._turn.acquire()
+        finally:
+            self._wanted.clear()
+        try:
+            yield
+        finally:
+            self._turn.release()
+
     def _hand_over(self) -> None:
         """Deja la entrega del buzón al otro hilo (lo crea la primera vez)."""
         with self._starting:
@@ -291,7 +314,7 @@ class Outbox:
             attempt = 0
             while not self._closing.is_set() and self.pending():
                 try:
-                    self.flush()
+                    self.flush(yielding=True)
                     stopped = self._stopped_by
                 except Exception as error:  # nada puede terminar este hilo: nadie más entregaría los avisos
                     log.exception("Falló la entrega del buzón de envíos; se vuelve a intentar")
@@ -300,6 +323,8 @@ class Outbox:
                     if attempt:
                         log.info("El Control Room volvió a responder: ya recibió lo que esperaba en el buzón")
                     attempt = 0
+                    if self._wanted.is_set():  # sin esta pausa lo tomaría de nuevo antes que quien lo espera
+                        self._closing.wait(YIELD_S)
                     continue
                 if not attempt:
                     log.warning("El Control Room no recibe los avisos: %s en el buzón, salen apenas responda. El "

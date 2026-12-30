@@ -102,13 +102,22 @@ class ControlRoomQueue:
         """Cuenta las claves fijas. La comparte ``without_waiting``: dos cambios nunca llevan la misma."""
         self._clock = clock or SystemClock()
         self._waits = True
+        self._only_if: dict[str, Any] = {}
 
     def without_waiting(self) -> ControlRoomQueue:
         """Esta cola, para avisar de lo que ya ocurrió sin esperar al Control Room: cada cambio queda en el buzón, lo
         entrega otro hilo en orden y siempre levanta ``SentLaterError`` (no hay respuesta que devolver). Leer, tomar un
-        ítem y ``durable=False`` siguen esperando."""
+        ítem y ``durable=False`` siguen esperando su respuesta; leer no insiste si el Control Room se queda callado."""
         other = copy.copy(self)
         other._waits = False
+        return other
+
+    def only_if(self, progress: Mapping[str, Any]) -> ControlRoomQueue:
+        """Esta cola, con una condición para todos sus cambios a ítems: valen solo mientras el avance del ítem tenga
+        esos valores. Así, un aviso que sale tarde del buzón no cambia un ítem que ya es de otra máquina o que una
+        persona ya resolvió: el Control Room lo rechaza (``item_cambiado``)."""
+        other = copy.copy(self)
+        other._only_if = {**self._only_if, **progress}
         return other
 
     # --- envío ---------------------------------------------------------------------------------------------------
@@ -132,7 +141,7 @@ class ControlRoomQueue:
         wanted = {name: value for name, value in query.items() if value is not None}
         path = f"{resource}?{urlencode(wanted)}" if wanted else resource
         try:
-            return self.outbox.send_now("GET", path)
+            return self.outbox.send_now("GET", path, patient=self._waits)
         except ControlRoomAnswerError as error:
             if error.status == 404:
                 return {}
@@ -259,8 +268,8 @@ class ControlRoomQueue:
         ``ControlRoomUnavailableError``)."""
         change = _change(item_uid, event=event, detail=detail, status=status, tag=tag, progress=progress,
                          exception_code=exception_code, exception_detail=exception_detail,
-                         actor=actor or self.actor, expect_progress=expect_progress, add_attempt=add_attempt,
-                         reset_attempts=reset_attempts, observation_code=observation_code,
+                         actor=actor or self.actor, expect_progress=self._expected(expect_progress),
+                         add_attempt=add_attempt, reset_attempts=reset_attempts, observation_code=observation_code,
                          observation_detail=observation_detail, clear_codes=clear_codes, personal=personal,
                          full_data=full_data)
         answer = self._write("POST", "queue/items/change", {"run_id": self.run_id, "changes": [change]},
@@ -279,6 +288,7 @@ class ControlRoomQueue:
                      progress: Mapping[str, Any] | Callable[[str], Mapping[str, Any] | None] | None = None,
                      exception_code: str | None = None, exception_detail: str | None = None,
                      actor: str | None = None, only_statuses: Collection[str] | None = None,
+                     expect_progress: Mapping[str, Any] | None = None,
                      reset_attempts: bool = False, observation_code: str | None = None,
                      observation_detail: str | None = None, clear_codes: bool = False,
                      personal: Mapping[str, str] | Callable[[str], Mapping[str, str] | None] | None = None,
@@ -286,8 +296,9 @@ class ControlRoomQueue:
                      ) -> list[ItemRecord]:
         """Como ``WorkQueue.update_items``: el mismo cambio a varios ítems, todos o ninguno (de a 1.000 o 4 MB).
         ``detail``, ``progress``, ``personal`` y ``full_data`` pueden ser una función del ``item_uid`` (lo propio de
-        cada ítem). Si una parte queda en el buzón, las que siguen van detrás de ella y al final
-        ``QueuedWriteError``."""
+        cada ítem). ``expect_progress``, como en ``update_item``: si uno de los ítems que se cambian no lo cumple, no
+        cambia ninguno (los que no están en ``only_statuses`` se saltan antes). Si una parte queda en el buzón, las que
+        siguen van detrás de ella y al final ``QueuedWriteError``."""
         def each(value: Any, uid: str) -> Any:
             return value(uid) if callable(value) else value
 
@@ -296,7 +307,8 @@ class ControlRoomQueue:
                     exception_code=exception_code, exception_detail=exception_detail, actor=actor or self.actor,
                     reset_attempts=reset_attempts, observation_code=observation_code,
                     observation_detail=observation_detail, clear_codes=clear_codes, only_statuses=only_statuses,
-                    personal=each(personal, uid), full_data=each(full_data, uid))
+                    expect_progress=self._expected(expect_progress), personal=each(personal, uid),
+                    full_data=each(full_data, uid))
             for uid in dict.fromkeys(item_uids)]
         changed: list[ItemRecord] = []
         writes = _Writes(self._write)
@@ -306,6 +318,9 @@ class ControlRoomQueue:
         if writes.queued is not None:
             raise writes.queued
         return changed
+
+    def _expected(self, progress: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        return {**self._only_if, **(progress or {})} or None
 
     def history(self, item_uid: str) -> list[dict[str, Any]]:
         return list(self._read(f"queue/items/{quote(item_uid, safe='')}/history").get("history") or [])

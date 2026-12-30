@@ -92,6 +92,29 @@ def test_la_cola_del_control_room_hace_lo_mismo_que_la_local(outbox: Outbox, roo
     assert queue.item("R-no-existe:1") is None
 
 
+def test_una_condicion_que_vale_para_todos_los_cambios_a_un_item(outbox: Outbox, room: FakeCentralRoom):
+    """Con el robot en dos máquinas: lo que una avisa de un caso vale mientras el caso siga siendo suyo."""
+    queue = queue_of(outbox)
+    request = queue.add_request(source="archivo", source_name="a.xlsx", content_sha256="h1", items=items(2))
+    uid, other = f"{request.request_id}:1", f"{request.request_id}:2"
+    queue.update_item(uid, event="EN_MAQUINA", progress={"equipo": "SRV-A"})
+    mine = queue.only_if({"equipo": "SRV-A"})
+    assert mine.update_item(uid, event="PASO", progress={"etapa": "uno"}, expect_progress={"etapa": None}).progress == {
+        "equipo": "SRV-A", "etapa": "uno"}
+    with pytest.raises(StaleItemError):
+        mine.update_item(other, event="PASO")
+    with pytest.raises(StaleItemError):  # se suma a la condición del cambio, no la reemplaza
+        mine.update_item(uid, event="PASO", expect_progress={"etapa": "otra"})
+    with pytest.raises(SentLaterError):
+        mine.without_waiting().update_items([uid], event="FIN", status=COMPLETED, progress={"equipo": None})
+    eventually(lambda: outbox.pending() == 0)
+    with pytest.raises(StaleItemError):  # ya no es suyo
+        mine.update_items([uid], event="TARDE")
+    assert mine.update_items([uid], event="TARDE", only_statuses=(PENDING,)) == []  # ni se mira: ya terminó
+    assert queue.update_item(uid, event="NOTA").status == COMPLETED  # la cola de siempre no cambió
+    assert room.events(uid) == ["CREADO", "EN_MAQUINA", "PASO", "FIN", "NOTA"] and room.events(other) == ["CREADO"]
+
+
 def test_una_carga_grande_va_en_partes(outbox: Outbox, room: FakeCentralRoom, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(central_queue, "LOAD_ITEMS", 2)
     request = queue_of(outbox).add_request(source="archivo", source_name="b.xlsx", content_sha256="h2",
@@ -421,6 +444,45 @@ def test_con_un_control_room_muy_lento_no_se_espera_a_que_salga_todo(outbox: Out
     with pytest.raises(QueuedWriteError):
         queue.add_request(source="archivo", source_name="l.xlsx", content_sha256="h12", items=items(), request_id="Rl")
     assert time.monotonic() - started < 0.9 and 0 < outbox.pending() < 21
+
+
+def test_el_hilo_que_entrega_el_buzon_le_cede_el_turno_a_quien_espera_respuesta(
+        outbox: Outbox, room: FakeCentralRoom, monkeypatch: pytest.MonkeyPatch):
+    """Con mucho en el buzón y un Control Room que contesta lento, un envío que espera respuesta no aguarda a que el
+    otro hilo lo vacíe."""
+    queue, (uid,) = loaded(outbox)
+    real = outbox.client.call
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.05)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(outbox.client, "call", slow)
+    monkeypatch.setattr(central_outbox, "CATCH_UP_S", 0.1)
+    for step in range(40):
+        with pytest.raises(SentLaterError):
+            queue.without_waiting().update_item(uid, event=f"PASO_{step}")
+    eventually(lambda: "PASO_0" in room.events(uid))  # el otro hilo ya está entregando
+    started = time.monotonic()
+    with pytest.raises(QueuedWriteError):
+        queue.add_request(source="archivo", source_name="l.xlsx", content_sha256="h12", items=items(), request_id="Rl")
+    assert time.monotonic() - started < 0.9 and outbox.pending() > 20
+    eventually(lambda: outbox.pending() == 0, 15)  # y sigue entregando, en orden
+    assert room.events(uid) == ["CREADO", *(f"PASO_{step}" for step in range(40))] and "Rl" in room.c_requests
+
+
+def test_leer_sin_esperar_no_insiste_con_un_control_room_callado(outbox: Outbox, room: FakeCentralRoom,
+                                                                 monkeypatch: pytest.MonkeyPatch):
+    queue, (uid,) = loaded(outbox)
+    monkeypatch.setattr(central_outbox, "SLOW_S", 0.0)  # cada intento demoró lo de un Control Room colgado
+    room.down = True
+    asked = []
+    for reader in (queue, queue.without_waiting()):
+        before = len(room.calls)
+        with pytest.raises(ControlRoomUnavailableError):
+            reader.item(uid)
+        asked.append(len(room.calls) - before)
+    assert asked == [3, 1]
 
 
 def test_un_aviso_que_llega_mientras_sale_otro_no_es_una_falla(outbox: Outbox, room: FakeCentralRoom,
